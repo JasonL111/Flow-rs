@@ -1,0 +1,25 @@
+[package]
+name = "flow"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+rfd = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+log = "0.4"
+env_logger = "0.11"
+tempfile = "3"
+filetime = "0.2"
+walkdir = "2"
+fs2 = "0.4"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"

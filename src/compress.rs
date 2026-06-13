@@ -1,0 +1,659 @@
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use crate::messages::UiMessage;
+use crate::probe::{ffprobe_duration, ffprobe_video_info, VideoInfo};
+use crate::utils::{
+    compressed_companion_path, oth_companion_path, sanitize_cli_path, verify_same_file,
+    SIZE_KEEP_RATIO,
+};
+
+pub enum EncoderConfig {
+    Vaapi { device: String },
+    SvtAv1 { preset: u32, crf: u32, threads: Option<u32>, lp: Option<u32> },
+}
+
+pub fn should_compress_codec(codec: Option<&str>, codec_mode: &str) -> (bool, String) {
+    let Some(codec) = codec else {
+        return (false, "unknown codec".into());
+    };
+    match codec_mode {
+        "hevc_only" => {
+            if codec == "hevc" || codec == "h265" {
+                return (true, String::new());
+            }
+            if codec == "av1" {
+                return (false, "already av1".into());
+            }
+            (false, format!("skip codec={}", codec))
+        }
+        "non_av1" => {
+            if codec == "av1" {
+                return (false, "already av1".into());
+            }
+            (true, String::new())
+        }
+        _ => (false, format!("unknown codec mode={}", codec_mode)),
+    }
+}
+
+fn build_compress_cmd(
+    file_path: &Path,
+    device: &str,
+    info: &VideoInfo,
+    output_path: &Path,
+) -> Vec<String> {
+    let fmt_filter = if info.is_10bit() {
+        "format=p010,hwupload"
+    } else {
+        "format=nv12,hwupload"
+    };
+
+    let mut cmd = vec![
+        crate::utils::ffmpeg_bin().to_string(),
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-nostdin".to_string(),
+        "-nostats".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-vaapi_device".to_string(),
+        device.to_string(),
+        "-i".to_string(),
+        file_path.to_string_lossy().to_string(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-map".to_string(),
+        "0:a?".to_string(),
+        "-map".to_string(),
+        "0:t?".to_string(),
+        "-map".to_string(),
+        "0:s?".to_string(),
+        "-vf".to_string(),
+        fmt_filter.to_string(),
+        "-c:v".to_string(),
+        "av1_vaapi".to_string(),
+        "-rc_mode".to_string(),
+        "VBR".to_string(),
+        "-b:v".to_string(),
+        "36M".to_string(),
+        "-maxrate".to_string(),
+        "46M".to_string(),
+        "-g".to_string(),
+        "240".to_string(),
+        "-quality".to_string(),
+        "1".to_string(),
+        "-c:a".to_string(),
+        "copy".to_string(),
+        "-c:s".to_string(),
+        "copy".to_string(),
+        "-map_metadata".to_string(),
+        "0".to_string(),
+        "-map_chapters".to_string(),
+        "0".to_string(),
+        "-movflags".to_string(),
+        "use_metadata_tags".to_string(),
+    ];
+
+    for (flag, value) in [
+        ("color_primaries", &info.color_primaries),
+        ("color_trc", &info.color_transfer),
+        ("colorspace", &info.color_space),
+        ("color_range", &info.color_range),
+    ] {
+        if let Some(v) = value {
+            let lowered = v.to_lowercase();
+            if lowered != "unknown" && lowered != "unspecified" && lowered != "reserved" {
+                cmd.push(format!("-{}", flag));
+                cmd.push(v.clone());
+            }
+        }
+    }
+
+    cmd.push(sanitize_cli_path(output_path).to_string_lossy().to_string());
+    cmd
+}
+
+fn build_compress_cmd_svt_av1(
+    file_path: &Path,
+    info: &VideoInfo,
+    output_path: &Path,
+    preset: u32,
+    crf: u32,
+    threads: Option<u32>,
+    lp: Option<u32>,
+) -> Vec<String> {
+    let (vfilter, pix_fmt) = if info.is_10bit() {
+        ("format=yuv420p10le", "yuv420p10le")
+    } else {
+        ("format=yuv420p", "yuv420p")
+    };
+
+    let mut cmd = vec![
+        crate::utils::ffmpeg_bin().to_string(),
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-nostdin".to_string(),
+        "-nostats".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-i".to_string(),
+        file_path.to_string_lossy().to_string(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-map".to_string(),
+        "0:a?".to_string(),
+        "-map".to_string(),
+        "0:t?".to_string(),
+        "-map".to_string(),
+        "0:s?".to_string(),
+        "-vf".to_string(),
+        vfilter.to_string(),
+        "-c:v".to_string(),
+        "libsvtav1".to_string(),
+        "-preset".to_string(),
+        preset.to_string(),
+        "-crf".to_string(),
+        crf.to_string(),
+        "-g".to_string(),
+        "240".to_string(),
+        "-pix_fmt".to_string(),
+        pix_fmt.to_string(),
+    ];
+
+let mut svt_params = Vec::new();
+    if let Some(n) = threads {
+        if n > 0 {
+            svt_params.push(format!("pin={}", n));
+        }
+    }
+    if let Some(n) = lp {
+        if n > 0 {
+            svt_params.push(format!("lp={}", n));
+        }
+    }
+    if !svt_params.is_empty() {
+        cmd.push("-svtav1-params".to_string());
+        cmd.push(svt_params.join(":"));
+    }
+
+    cmd.extend_from_slice(&[
+        "-c:a".to_string(),
+        "copy".to_string(),
+        "-c:s".to_string(),
+        "copy".to_string(),
+        "-map_metadata".to_string(),
+        "0".to_string(),
+        "-map_chapters".to_string(),
+        "0".to_string(),
+        "-movflags".to_string(),
+        "use_metadata_tags".to_string(),
+    ]);
+
+    for (flag, value) in [
+        ("color_primaries", &info.color_primaries),
+        ("color_trc", &info.color_transfer),
+        ("colorspace", &info.color_space),
+        ("color_range", &info.color_range),
+    ] {
+        if let Some(v) = value {
+            let lowered = v.to_lowercase();
+            if lowered != "unknown" && lowered != "unspecified" && lowered != "reserved" {
+                cmd.push(format!("-{}", flag));
+                cmd.push(v.clone());
+            }
+        }
+    }
+
+    cmd.push(sanitize_cli_path(output_path).to_string_lossy().to_string());
+    cmd
+}
+
+fn verify_duration(src_duration: Option<f64>, dst: &Path) -> (bool, Option<f64>) {
+    let Some(src_dur) = src_duration else {
+        return (true, None);
+    };
+    if src_dur <= 0.0 {
+        return (true, None);
+    }
+
+    let Some(dst_dur) = ffprobe_duration(dst) else {
+        return (false, None);
+    };
+    if dst_dur <= 0.0 {
+        return (false, None);
+    }
+
+    let drift = (src_dur - dst_dur).abs();
+    let allowed = 2.0f64.max(src_dur * 0.02);
+    (drift <= allowed, Some(dst_dur))
+}
+
+fn ffmpeg_total_us(duration: Option<f64>) -> u64 {
+    if let Some(d) = duration {
+        if d > 0.0 {
+            return (d * 1_000_000.0) as u64;
+        }
+    }
+    0
+}
+
+fn restore_timestamps(path: &Path, atime_ns: i64, mtime_ns: i64) {
+    let atime = filetime::FileTime::from_unix_time(
+        atime_ns / 1_000_000_000,
+        (atime_ns % 1_000_000_000) as u32,
+    );
+    let mtime = filetime::FileTime::from_unix_time(
+        mtime_ns / 1_000_000_000,
+        (mtime_ns % 1_000_000_000) as u32,
+    );
+    filetime::set_file_times(path, atime, mtime).ok();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compress_mp4(
+    file_path: &Path,
+    encoder: &EncoderConfig,
+    dry_run: bool,
+    output_dir: &Path,
+    keep_original: bool,
+    file_index: u32,
+    file_total: u32,
+    tx: &std::sync::mpsc::Sender<UiMessage>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<bool, crate::error::FlowError> {
+    if dry_run {
+        let final_path = if keep_original {
+            compressed_companion_path(file_path, output_dir)
+        } else if output_dir != file_path.parent().unwrap_or(Path::new(".")) {
+            crate::utils::unique_destination(output_dir, file_path, false)
+        } else {
+            file_path.to_path_buf()
+        };
+        let _ = tx.send(UiMessage::Log(format!(
+            "would compress: {} -> {}",
+            file_path.display(),
+            final_path.display()
+        )));
+        return Ok(true);
+    }
+
+    let original_stat = match fs::metadata(file_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = tx.send(UiMessage::Log(format!(
+                "failed: {} ({})",
+                file_path.display(),
+                e
+            )));
+            return Ok(false);
+        }
+    };
+    let original_size = original_stat.len();
+
+    use std::os::unix::fs::MetadataExt;
+    let original_dev = original_stat.dev();
+    let original_ino = original_stat.ino();
+    let atime_ns = original_stat.atime_nsec();
+    let mtime_ns = original_stat.mtime_nsec();
+
+    let info = ffprobe_video_info(file_path);
+
+    if !info.probed_ok {
+        let _ = tx.send(UiMessage::Log(format!(
+            "skipped: {} (ffprobe failed, cannot determine video info)",
+            file_path.display()
+        )));
+        return Ok(false);
+    }
+
+    // Verify file was not replaced between ffprobe and ffmpeg start
+    if let Ok(current_stat) = fs::metadata(file_path) {
+        if current_stat.dev() != original_dev
+            || current_stat.ino() != original_ino
+            || current_stat.len() != original_size
+        {
+            let _ = tx.send(UiMessage::Log(format!(
+                "skipped: {} (file changed during processing)",
+                file_path.display()
+            )));
+            return Ok(false);
+        }
+    } else {
+        let _ = tx.send(UiMessage::Log(format!(
+            "skipped: {} (file disappeared)",
+            file_path.display()
+        )));
+        return Ok(false);
+    }
+
+    fs::create_dir_all(output_dir).map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
+
+    // Create temp file
+    let suffix = file_path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let prefix = format!(
+        "{}_temp_",
+        file_path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+    );
+
+    let temp_suffix = format!(".{}", suffix);
+    let temp_path = {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&prefix).suffix(&temp_suffix);
+        builder
+            .tempfile_in(output_dir)
+            .map_err(|e| crate::error::FlowError::Other(format!("tempfile failed: {}", e)))?
+            .into_temp_path()
+    };
+
+    let cmd = match encoder {
+        EncoderConfig::Vaapi { device } => {
+            build_compress_cmd(file_path, device, &info, &temp_path)
+        }
+        EncoderConfig::SvtAv1 { preset, crf, threads, lp } => {
+            build_compress_cmd_svt_av1(file_path, &info, &temp_path, *preset, *crf, *threads, *lp)
+        }
+    };
+    let total_us = ffmpeg_total_us(info.duration);
+
+    if total_us > 0 {
+        let _ = tx.send(UiMessage::FileProgress {
+            file_idx: file_index,
+            file_total,
+            ts_us: 0,
+            total_us,
+            filename: file_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+        });
+    }
+
+    let mut child = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| crate::error::FlowError::Other(format!("ffmpeg spawn failed: {}", e)))?;
+
+    let stdout = child.stdout.take().ok_or_else(|| crate::error::FlowError::Other("could not capture stdout".into()))?;
+    let stderr = child.stderr.take();
+
+    // Read stderr in background, keeping only last 50 lines
+    const STDERR_MAX_LINES: usize = 50;
+    let stderr_lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr_lines_clone = stderr_lines.clone();
+    if let Some(stderr) = stderr {
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim().to_string();
+                if !trimmed.is_empty() {
+                    let mut buf = stderr_lines_clone.lock().unwrap();
+                    buf.push(trimmed);
+                    if buf.len() > STDERR_MAX_LINES {
+                        let excess = buf.len() - STDERR_MAX_LINES;
+                        buf.drain(0..excess);
+                    }
+                }
+            }
+        });
+    }
+
+    let mut last_progress_ts: u64 = 0;
+    let reader = BufReader::new(stdout);
+
+    for line in reader.lines() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&temp_path);
+            return Err(crate::error::FlowError::Cancelled);
+        }
+
+        let line = line.unwrap_or_default();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if let Some(ts_str) = trimmed.strip_prefix("out_time_us=") {
+            let ts: u64 = ts_str.parse().unwrap_or(0);
+            if total_us > 0 {
+                let min_interval = (total_us / 200).max(50_000);
+                if ts - last_progress_ts >= min_interval {
+                    last_progress_ts = ts;
+                    let _ = tx.send(UiMessage::FileProgress {
+                        file_idx: file_index,
+                        file_total,
+                        ts_us: ts,
+                        total_us,
+                        filename: file_path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string(),
+                    });
+                }
+            }
+        } else if trimmed == "progress=end" && total_us > 0 {
+            let _ = tx.send(UiMessage::FileProgress {
+                file_idx: file_index,
+                file_total,
+                ts_us: total_us,
+                total_us,
+                filename: file_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
+            });
+        }
+    }
+
+    let status = child.wait().map_err(|e| crate::error::FlowError::Other(format!("ffmpeg wait failed: {}", e)))?;
+
+    if total_us > 0 {
+        let _ = tx.send(UiMessage::FileProgress {
+            file_idx: file_index,
+            file_total,
+            ts_us: total_us,
+            total_us,
+            filename: file_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+        });
+    }
+
+    if status.success() && temp_path.exists() {
+        let temp_size = fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
+
+        if temp_size == 0 {
+            let _ = fs::remove_file(&temp_path);
+            let _ = tx.send(UiMessage::Log(format!(
+                "failed: {} (zero-size output)",
+                file_path.display()
+            )));
+            return Ok(false);
+        }
+
+        let (ok, dst_dur) = verify_duration(info.duration, &temp_path);
+        if !ok {
+            let _ = fs::remove_file(&temp_path);
+            let _ = tx.send(UiMessage::Log(format!(
+                "failed: {} (duration mismatch: src={:.3}s out={:?})",
+                file_path.display(),
+                info.duration.unwrap_or(0.0),
+                dst_dur
+            )));
+            return Ok(false);
+        }
+
+        if temp_size >= (original_size as f64 * SIZE_KEEP_RATIO) as u64 {
+            let _ = fs::remove_file(&temp_path);
+
+            let _ = tx.send(UiMessage::Log(format!(
+                "output not smaller: {}B >= {}B * {:.2}, keeping original",
+                temp_size, original_size, SIZE_KEEP_RATIO
+            )));
+
+            if !verify_same_file(file_path, original_dev, original_ino) {
+                let _ = tx.send(UiMessage::Log(format!(
+                    "failed: {} (file replaced during compression)",
+                    file_path.display()
+                )));
+                return Ok(false);
+            }
+
+            let final_path = if keep_original {
+                oth_companion_path(file_path, output_dir)
+            } else if output_dir != file_path.parent().unwrap_or(Path::new(".")) {
+                crate::utils::unique_destination(output_dir, file_path, false)
+            } else {
+                file_path.to_path_buf()
+            };
+
+            if keep_original {
+                if final_path.exists() {
+                    let _ = tx.send(UiMessage::Log(format!(
+                        "skipped: {} (companion exists: {})",
+                        file_path.display(),
+                        final_path.file_name().unwrap_or_default().to_string_lossy()
+                    )));
+                    return Ok(false);
+                }
+                fs::copy(file_path, &final_path)
+                    .map_err(|e| crate::error::FlowError::Other(format!("copy failed: {}", e)))?;
+            } else if output_dir != file_path.parent().unwrap_or(Path::new(".")) {
+                fs::rename(file_path, &final_path)
+                    .map_err(|e| crate::error::FlowError::Other(format!("rename failed: {}", e)))?;
+            }
+
+            restore_timestamps(&final_path, atime_ns, mtime_ns);
+
+            let _ = tx.send(UiMessage::Log(format!(
+                "kept original: {} -> {} ({}B)",
+                file_path.display(),
+                final_path.display(),
+                original_size
+            )));
+            return Ok(true);
+        }
+
+        // Compression succeeded and file is smaller
+        if keep_original {
+            let final_path = compressed_companion_path(file_path, output_dir);
+            if final_path.exists() {
+                let _ = fs::remove_file(&temp_path);
+                let _ = tx.send(UiMessage::Log(format!(
+                    "skipped: {} (companion exists: {})",
+                    file_path.display(),
+                    final_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                )));
+                return Ok(false);
+            }
+            temp_path
+                .persist(&final_path)
+                .map_err(|e| crate::error::FlowError::Other(format!("persist failed: {}", e)))?;
+            restore_timestamps(&final_path, atime_ns, mtime_ns);
+
+            let _ = tx.send(UiMessage::Log(format!(
+                "compressed: {} -> {} ({}B -> {}B)",
+                file_path.display(),
+                final_path.display(),
+                original_size,
+                temp_size
+            )));
+        } else if output_dir != file_path.parent().unwrap_or(Path::new(".")) {
+            let final_path = crate::utils::unique_destination(output_dir, file_path, false);
+            temp_path
+                .persist(&final_path)
+                .map_err(|e| crate::error::FlowError::Other(format!("persist failed: {}", e)))?;
+            restore_timestamps(&final_path, atime_ns, mtime_ns);
+
+            if file_path.exists() && verify_same_file(file_path, original_dev, original_ino) {
+                fs::remove_file(file_path).ok();
+            }
+
+            let _ = tx.send(UiMessage::Log(format!(
+                "compressed: {} -> {} ({}B -> {}B)",
+                file_path.display(),
+                final_path.display(),
+                original_size,
+                temp_size
+            )));
+        } else {
+            let final_path = file_path;
+
+            if !verify_same_file(file_path, original_dev, original_ino) {
+                let _ = fs::remove_file(&temp_path);
+                let _ = tx.send(UiMessage::Log(format!(
+                    "failed: {} (file replaced during compression)",
+                    file_path.display()
+                )));
+                return Ok(false);
+            }
+
+            temp_path
+                .persist(final_path)
+                .map_err(|e| crate::error::FlowError::Other(format!("persist failed: {}", e)))?;
+            restore_timestamps(final_path, atime_ns, mtime_ns);
+
+            let _ = tx.send(UiMessage::Log(format!(
+                "compressed: {} ({}B -> {}B)",
+                file_path.display(),
+                original_size,
+                temp_size
+            )));
+        }
+
+        return Ok(true);
+    }
+
+    let _ = fs::remove_file(&temp_path);
+
+    if let Ok(lines) = stderr_lines.lock() {
+        if lines.is_empty() {
+            let _ = tx.send(UiMessage::Log(format!(
+                "failed: {} (exit code: {})",
+                file_path.display(),
+                status.code().map_or("N/A".into(), |c| c.to_string())
+            )));
+        } else {
+            let _ = tx.send(UiMessage::Log(format!(
+                "failed: {}",
+                file_path.display()
+            )));
+            for line in lines.iter() {
+                let _ = tx.send(UiMessage::Log(line.clone()));
+            }
+        }
+    } else {
+        let _ = tx.send(UiMessage::Log(format!(
+            "failed: {}",
+            file_path.display()
+        )));
+    }
+
+    Ok(false)
+}
