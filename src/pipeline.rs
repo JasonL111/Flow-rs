@@ -156,6 +156,7 @@ pub fn filter_low_quality_videos(
     Ok(quarantined)
 }
 
+
 #[allow(clippy::too_many_arguments)]
 pub fn compress_all_mp4(
     source_dir: &Path,
@@ -175,56 +176,179 @@ pub fn compress_all_mp4(
         return Ok(0);
     }
 
+    // ------------------------------------------------------------
+    // Scan source directory
+    // ------------------------------------------------------------
     let mut files = Vec::new();
-    for entry in
-        walkdir::WalkDir::new(source_dir).sort_by_file_name()
-    {
-        let Ok(entry) = entry else { continue };
+
+    for entry in walkdir::WalkDir::new(source_dir).sort_by_file_name() {
+        let Ok(entry) = entry else {
+            continue;
+        };
+
         let path = entry.path();
+
         if !path.is_file() {
             continue;
         }
-        let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+
+        let ext = path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+
         if ext != "mp4" {
             continue;
         }
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+
+        let stem = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+
+        // Skip temporary encoding files
         if stem.contains("_temp_") {
             continue;
         }
-        if is_compressed_output(path) {
-            continue;
-        }
-        // Skip files in LOW_QUALITY directory (component-based check)
+
+        // Skip LOW_QUALITY directory
         if path
             .components()
             .any(|c| c.as_os_str().to_string_lossy() == sorted_dirs::LOW)
         {
             continue;
         }
+
+        // IMPORTANT:
+        // Do NOT skip _av1 / _oth files here.
+        // They are handled below and copied directly to output_dir.
         files.push(path.to_path_buf());
     }
 
     let total = files.len() as u32;
     let mut count: u32 = 0;
 
+    // ------------------------------------------------------------
+    // Process files
+    // ------------------------------------------------------------
     for (idx, file_path) in files.iter().enumerate() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(crate::error::FlowError::Cancelled);
         }
 
-        let codec = ffprobe_video_codec(file_path);
-        let (should_run, reason) = should_compress_codec(codec.as_deref(), codec_mode);
+        // --------------------------------------------------------
+        // Already processed files:
+        //
+        // xxx_av1.mp4
+        // xxx_oth.mp4
+        //
+        // Do not probe or encode them.
+        // Copy directly to destination.
+        // --------------------------------------------------------
+        if is_compressed_output(file_path) {
+            let src_parent = file_path
+                .parent()
+                .unwrap_or(Path::new("."));
 
+            // Source and destination are already the same directory.
+            if output_dir == src_parent {
+                let _ = tx.send(UiMessage::Log(format!(
+                    "already at destination: {}",
+                    file_path.display()
+                )));
+            } else {
+                fs::create_dir_all(output_dir).map_err(|e| {
+                    crate::error::FlowError::Other(format!(
+                        "mkdir failed: {}",
+                        e
+                    ))
+                })?;
+
+                let dst = output_dir.join(
+                    file_path
+                        .file_name()
+                        .unwrap_or_default()
+                );
+
+                // Never overwrite an existing tagged file.
+                if dst.exists() {
+                    let _ = tx.send(UiMessage::Log(format!(
+                        "skipped copy: {} (destination exists: {})",
+                        file_path.display(),
+                        dst.display()
+                    )));
+                } else if dry_run {
+                    count += 1;
+
+                    let _ = tx.send(UiMessage::Log(format!(
+                        "would copy tagged file: {} -> {}",
+                        file_path.display(),
+                        dst.display()
+                    )));
+                } else {
+                    match fs::copy(file_path, &dst) {
+                        Ok(_) => {
+                            count += 1;
+
+                            let _ = tx.send(UiMessage::Log(format!(
+                                "copied tagged file: {} -> {}",
+                                file_path.display(),
+                                dst.display()
+                            )));
+                        }
+
+                        Err(e) => {
+                            let _ = tx.send(UiMessage::Log(format!(
+                                "failed to copy tagged file: {} -> {} ({})",
+                                file_path.display(),
+                                dst.display(),
+                                e
+                            )));
+                        }
+                    }
+                }
+            }
+
+            let _ = tx.send(UiMessage::Progress {
+                current: idx as u32 + 1,
+                total,
+                detail: file_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
+            });
+
+            continue;
+        }
+
+        // --------------------------------------------------------
+        // Normal MP4:
+        // detect codec and decide whether it needs compression.
+        // --------------------------------------------------------
+        let codec = ffprobe_video_codec(file_path);
+
+        let (should_run, reason) =
+            should_compress_codec(codec.as_deref(), codec_mode);
+
+        // --------------------------------------------------------
+        // Codec does not require compression
+        // --------------------------------------------------------
         if !should_run {
+            // Already AV1, but filename does not yet contain _av1.
             if reason == "already av1" {
                 if keep_original {
-                    let dst = compressed_companion_path(file_path, output_dir);
+                    let dst =
+                        compressed_companion_path(file_path, output_dir);
+
                     if dst.exists() {
                         let _ = tx.send(UiMessage::Log(format!(
                             "skipped: {} (companion exists: {})",
                             file_path.display(),
-                            dst.file_name().unwrap_or_default().to_string_lossy()
+                            dst.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
                         )));
                     } else if dry_run {
                         let _ = tx.send(UiMessage::Log(format!(
@@ -233,7 +357,11 @@ pub fn compress_all_mp4(
                             dst.display()
                         )));
                     } else {
-                        fs::create_dir_all(dst.parent().unwrap_or(output_dir)).ok();
+                        fs::create_dir_all(
+                            dst.parent().unwrap_or(output_dir)
+                        )
+                        .ok();
+
                         if let Err(e) = fs::copy(file_path, &dst) {
                             let _ = tx.send(UiMessage::Log(format!(
                                 "failed to copy (already av1): {} -> {} ({})",
@@ -249,8 +377,12 @@ pub fn compress_all_mp4(
                             )));
                         }
                     }
-                } else if output_dir != file_path.parent().unwrap_or(Path::new(".")) {
-                    let dst = compressed_companion_path(file_path, output_dir);
+                } else if output_dir
+                    != file_path.parent().unwrap_or(Path::new("."))
+                {
+                    let dst =
+                        compressed_companion_path(file_path, output_dir);
+
                     if dry_run {
                         let _ = tx.send(UiMessage::Log(format!(
                             "would move (already av1): {} -> {}",
@@ -258,13 +390,24 @@ pub fn compress_all_mp4(
                             dst.display()
                         )));
                     } else {
-                        fs::create_dir_all(dst.parent().unwrap_or(output_dir)).ok();
+                        fs::create_dir_all(
+                            dst.parent().unwrap_or(output_dir)
+                        )
+                        .ok();
+
                         let new_path = if dst.exists() {
-                            unique_destination(output_dir, file_path, false)
+                            unique_destination(
+                                output_dir,
+                                file_path,
+                                false,
+                            )
                         } else {
                             dst
                         };
-                        if let Err(e) = fs::rename(file_path, &new_path) {
+
+                        if let Err(e) =
+                            fs::rename(file_path, &new_path)
+                        {
                             let _ = tx.send(UiMessage::Log(format!(
                                 "failed to move (already av1): {} -> {} ({})",
                                 file_path.display(),
@@ -284,6 +427,7 @@ pub fn compress_all_mp4(
                         "skipped: {} (already av1, in-place)",
                         file_path.display()
                     )));
+
                     let _ = tx.send(UiMessage::Progress {
                         current: idx as u32 + 1,
                         total,
@@ -293,9 +437,12 @@ pub fn compress_all_mp4(
                             .to_string_lossy()
                             .to_string(),
                     });
+
                     continue;
                 }
+
                 count += 1;
+
                 let _ = tx.send(UiMessage::Progress {
                     current: idx as u32 + 1,
                     total,
@@ -305,13 +452,19 @@ pub fn compress_all_mp4(
                         .to_string_lossy()
                         .to_string(),
                 });
+
                 continue;
             }
 
+            // Other codec skip reason
             let _ = tx.send(UiMessage::Log(format!(
                 "skipped: {} ({})",
                 file_path.display(),
-                if reason.is_empty() { "no match" } else { &reason }
+                if reason.is_empty() {
+                    "no match"
+                } else {
+                    &reason
+                }
             )));
 
             let _ = tx.send(UiMessage::Progress {
@@ -323,11 +476,18 @@ pub fn compress_all_mp4(
                     .to_string_lossy()
                     .to_string(),
             });
+
             continue;
         }
 
+        // --------------------------------------------------------
+        // If keeping originals, check whether a companion output
+        // already exists.
+        // --------------------------------------------------------
         if keep_original {
-            let companion = compressed_companion_path(file_path, output_dir);
+            let companion =
+                compressed_companion_path(file_path, output_dir);
+
             if companion.exists() {
                 let _ = tx.send(UiMessage::Log(format!(
                     "skipped: {} (companion exists: {})",
@@ -337,6 +497,7 @@ pub fn compress_all_mp4(
                         .unwrap_or_default()
                         .to_string_lossy()
                 )));
+
                 let _ = tx.send(UiMessage::Progress {
                     current: idx as u32 + 1,
                     total,
@@ -346,10 +507,13 @@ pub fn compress_all_mp4(
                         .to_string_lossy()
                         .to_string(),
                 });
+
                 continue;
             }
 
-            let oth = oth_companion_path(file_path, output_dir);
+            let oth =
+                oth_companion_path(file_path, output_dir);
+
             if oth.exists() {
                 let _ = tx.send(UiMessage::Log(format!(
                     "skipped: {} (companion exists: {})",
@@ -358,6 +522,7 @@ pub fn compress_all_mp4(
                         .unwrap_or_default()
                         .to_string_lossy()
                 )));
+
                 let _ = tx.send(UiMessage::Progress {
                     current: idx as u32 + 1,
                     total,
@@ -367,10 +532,14 @@ pub fn compress_all_mp4(
                         .to_string_lossy()
                         .to_string(),
                 });
+
                 continue;
             }
         }
 
+        // --------------------------------------------------------
+        // Compress normal MP4
+        // --------------------------------------------------------
         match compress_mp4(
             file_path,
             encoder,
@@ -382,8 +551,12 @@ pub fn compress_all_mp4(
             tx,
             cancel,
         ) {
-            Ok(true) => count += 1,
+            Ok(true) => {
+                count += 1;
+            }
+
             Ok(false) => {}
+
             Err(e) => {
                 let _ = tx.send(UiMessage::Log(format!(
                     "compress error: {} ({})",

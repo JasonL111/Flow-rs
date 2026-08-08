@@ -6,7 +6,7 @@ pub const VIDEO_EXTS: &[&str] = &[".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v
 
 pub mod sorted_dirs {
     pub const MP4: &str = "MP4";
-    pub const LRF: &str = "LRF";
+    pub const LRF: &str = "PREVIEW";
     pub const OTHER: &str = "OTHER";
     pub const LOW: &str = "LOW_QUALITY";
 }
