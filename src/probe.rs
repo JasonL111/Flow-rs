@@ -79,15 +79,6 @@ pub fn ffprobe_video_codec(file_path: &Path) -> Option<String> {
     }
 }
 
-const HDR_TRANSFERS: &[&str] = &[
-    "smpte2084",
-    "arib-std-b67",
-    "smpte428",
-    "smpte431",
-    "smpte432",
-    "iec61966-2-1",
-];
-
 impl VideoInfo {
     pub fn is_10bit(&self) -> bool {
         let pix = self.pix_fmt.as_deref().unwrap_or("").to_lowercase();
@@ -95,24 +86,6 @@ impl VideoInfo {
             || pix.ends_with("10be")
             || pix.ends_with("p10")
             || pix.contains("10le")
-    }
-
-    pub fn is_hdr(&self) -> bool {
-        let transfer = self.color_transfer.as_deref().unwrap_or("").to_lowercase();
-        if HDR_TRANSFERS.contains(&transfer.as_str()) {
-            return true;
-        }
-        if self.is_10bit() {
-            let primaries = self
-                .color_primaries
-                .as_deref()
-                .unwrap_or("")
-                .to_lowercase();
-            if primaries == "bt2020" {
-                return true;
-            }
-        }
-        false
     }
 }
 

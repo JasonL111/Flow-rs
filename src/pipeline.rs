@@ -17,12 +17,17 @@ pub fn sort_by_extension(
     root: &Path,
     dry_run: bool,
     tx: &std::sync::mpsc::Sender<UiMessage>,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<u32, crate::error::FlowError> {
     let files = utils::iter_files(root, false, &HashSet::new(), &HashSet::new());
     let total = files.len() as u32;
     let mut moved: u32 = 0;
 
     for (idx, file_path) in files.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::error::FlowError::Cancelled);
+        }
+
         let ext = file_path
             .extension()
             .unwrap_or_default()
@@ -42,17 +47,26 @@ pub fn sort_by_extension(
                 file_path.display(),
                 new_path.display()
             )));
+            moved += 1;
         } else {
-            let result = utils::move_file(file_path, &dst_dir, true);
-            if let Ok(p) = result {
-                let _ = tx.send(UiMessage::Log(format!(
-                    "moved: {} -> {}",
-                    file_path.display(),
-                    p.display()
-                )));
+            match utils::move_file(file_path, &dst_dir, true) {
+                Ok(p) => {
+                    let _ = tx.send(UiMessage::Log(format!(
+                        "moved: {} -> {}",
+                        file_path.display(),
+                        p.display()
+                    )));
+                    moved += 1;
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMessage::Log(format!(
+                        "failed to move: {} ({})",
+                        file_path.display(),
+                        e
+                    )));
+                }
             }
         }
-        moved += 1;
 
         let _ = tx.send(UiMessage::Progress {
             current: idx as u32 + 1,
@@ -73,9 +87,13 @@ pub fn filter_low_quality_videos(
     dry_run: bool,
     threshold: f64,
     tx: &std::sync::mpsc::Sender<UiMessage>,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<u32, crate::error::FlowError> {
     let mut skip_dirs = HashSet::new();
     skip_dirs.insert(sorted_dirs::LOW);
+    // PREVIEW clips are short previews by definition; they are not
+    // low-quality candidates and must not be mass-quarantined.
+    skip_dirs.insert(sorted_dirs::LRF);
 
     let files = utils::iter_files(root, true, &skip_dirs, &HashSet::new());
     let dst_dir = root.join(sorted_dirs::LOW);
@@ -83,6 +101,10 @@ pub fn filter_low_quality_videos(
     let mut quarantined: u32 = 0;
 
     for (idx, file_path) in files.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::error::FlowError::Cancelled);
+        }
+
         let ext = file_path
             .extension()
             .unwrap_or_default()
@@ -282,11 +304,12 @@ pub fn compress_all_mp4(
                     count += 1;
 
                     let _ = tx.send(UiMessage::Log(format!(
-                        "would copy tagged file: {} -> {}",
+                        "would {} tagged file: {} -> {}",
+                        if keep_original { "copy" } else { "move" },
                         file_path.display(),
                         dst.display()
                     )));
-                } else {
+                } else if keep_original {
                     match fs::copy(file_path, &dst) {
                         Ok(_) => {
                             count += 1;
@@ -301,6 +324,29 @@ pub fn compress_all_mp4(
                         Err(e) => {
                             let _ = tx.send(UiMessage::Log(format!(
                                 "failed to copy tagged file: {} -> {} ({})",
+                                file_path.display(),
+                                dst.display(),
+                                e
+                            )));
+                        }
+                    }
+                } else {
+                    // keep_original=false: move instead of copy, aligned with
+                    // untagged already-av1 files, so no source is left behind.
+                    match utils::rename_no_overwrite(file_path, &dst) {
+                        Ok(()) => {
+                            count += 1;
+
+                            let _ = tx.send(UiMessage::Log(format!(
+                                "moved tagged file: {} -> {}",
+                                file_path.display(),
+                                dst.display()
+                            )));
+                        }
+
+                        Err(e) => {
+                            let _ = tx.send(UiMessage::Log(format!(
+                                "failed to move tagged file: {} -> {} ({})",
                                 file_path.display(),
                                 dst.display(),
                                 e
@@ -406,7 +452,7 @@ pub fn compress_all_mp4(
                         };
 
                         if let Err(e) =
-                            fs::rename(file_path, &new_path)
+                            utils::rename_no_overwrite(file_path, &new_path)
                         {
                             let _ = tx.send(UiMessage::Log(format!(
                                 "failed to move (already av1): {} -> {} ({})",
@@ -599,7 +645,7 @@ pub fn full_pipeline(
     let out_dir = compress_output.unwrap_or(src_dir);
 
     let _ = tx.send(UiMessage::Log("step 1: sort by extension".into()));
-    let sorted_total = sort_by_extension(root, dry_run, tx)?;
+    let sorted_total = sort_by_extension(root, dry_run, tx, cancel)?;
     let _ = tx.send(UiMessage::Log(format!(
         "=== sorted {} files ===",
         sorted_total
@@ -612,7 +658,7 @@ pub fn full_pipeline(
     let _ = tx.send(UiMessage::Log(
         "step 2: filter low-quality videos in MP4 folder".into(),
     ));
-    let quarantined_total = filter_low_quality_videos(&mp4_dir, dry_run, 3.0, tx)?;
+    let quarantined_total = filter_low_quality_videos(&mp4_dir, dry_run, 3.0, tx, cancel)?;
     let _ = tx.send(UiMessage::Log(format!(
         "=== quarantined {} files ===",
         quarantined_total
@@ -638,9 +684,13 @@ pub fn full_pipeline(
         return Err(crate::error::FlowError::Cancelled);
     }
 
-    let _ = tx.send(UiMessage::Log(
-        "step 4: sync blake3 index on MP4 folder".into(),
-    ));
+    let scan_desc = index_scan_root
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| root.display().to_string());
+    let _ = tx.send(UiMessage::Log(format!(
+        "step 4: sync blake3 index on {}",
+        scan_desc
+    )));
     let indexed_total = sync_blake3_index(
         root,
         dry_run,

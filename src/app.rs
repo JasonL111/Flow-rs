@@ -192,20 +192,23 @@ impl FlowApp {
                     UiMessage::FileProgress {
                         file_idx,
                         file_total,
-                        ts_us: _,
-                        total_us: _,
+                        ts_us,
+                        total_us,
                         filename,
                     } => {
                         self.progress.file_current = file_idx;
                         self.progress.file_total = file_total;
+                        self.progress.file_ts_us = ts_us;
+                        self.progress.file_total_us = total_us;
                         self.progress.detail = filename;
                     }
                     UiMessage::Log(line) => {
                         let level = Self::classify_level(&line);
                         self.log(line, level);
                     }
-                    UiMessage::Done { summary: _ } => {
+                    UiMessage::Done => {
                         self.running = false;
+                        self.progress = ProgressState::default();
                         self.cleanup_lock();
                         self.cancel_flag
                             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -213,6 +216,7 @@ impl FlowApp {
                     UiMessage::Error(e) => {
                         self.log(format!("error: {}", e), LogLevel::Error);
                         self.running = false;
+                        self.progress = ProgressState::default();
                         self.cleanup_lock();
                         self.cancel_flag
                             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -220,6 +224,7 @@ impl FlowApp {
                     UiMessage::Cancelled => {
                         self.log("cancelled".to_string(), LogLevel::Warn);
                         self.running = false;
+                        self.progress = ProgressState::default();
                         self.cleanup_lock();
                         self.cancel_flag
                             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -228,6 +233,7 @@ impl FlowApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => drain = false,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.running = false;
+                    self.progress = ProgressState::default();
                     self.cleanup_lock();
                     drain = false;
                 }
@@ -245,7 +251,13 @@ impl FlowApp {
             return;
         }
 
-        if self.encoder == EncoderType::Vaapi {
+        // VAAPI device validation only matters for actions that actually
+        // invoke the encoder; Sort/Filter/Index must not require a GPU.
+        let needs_encoder = matches!(
+            self.selected_action,
+            AppAction::Compress | AppAction::FullPipeline
+        );
+        if needs_encoder && self.encoder == EncoderType::Vaapi {
             if let Err(e) = utils::validate_device(&self.device) {
                 self.log(e.to_string(), LogLevel::Error);
                 return;
@@ -354,8 +366,8 @@ impl FlowApp {
                 action,
                 root: root.clone(),
                 device: device.clone(),
-                vaapi_target_bitrate: vaapi_target_bitrate.clone(),
-                vaapi_max_bitrate: vaapi_max_bitrate.clone(),
+                vaapi_target_bitrate,
+                vaapi_max_bitrate,
                 dry_run,
                 compress_source: if compress_source.is_empty() {
                     None
@@ -389,12 +401,12 @@ svt_threads,
             let result = match req.action {
                 AppAction::Sort => {
                     let _ = tx.send(UiMessage::Log("--- sort ---".into()));
-                    pipeline::sort_by_extension(&req.root, req.dry_run, &tx)
+                    pipeline::sort_by_extension(&req.root, req.dry_run, &tx, &cancel)
                         .map(|n| format!("sorted {} files", n))
                 }
                 AppAction::Filter => {
                     let _ = tx.send(UiMessage::Log("--- filter ---".into()));
-                    pipeline::filter_low_quality_videos(&req.root, req.dry_run, 3.0, &tx)
+                    pipeline::filter_low_quality_videos(&req.root, req.dry_run, 3.0, &tx, &cancel)
                         .map(|n| format!("quarantined {} files", n))
                 }
                 AppAction::Compress => {
@@ -409,19 +421,7 @@ svt_threads,
                         .as_deref()
                         .map(|p| p.to_path_buf())
                         .unwrap_or_else(|| src.clone());
-                    let enc_cfg = match req.encoder {
-                        EncoderType::Vaapi => crate::compress::EncoderConfig::Vaapi {
-                            device: req.device.clone(),
-                            target_bitrate: req.vaapi_target_bitrate,
-                            max_bitrate: req.vaapi_max_bitrate,
-                        },
-                        EncoderType::SvtAv1 => crate::compress::EncoderConfig::SvtAv1 {
-                            preset: req.svt_preset,
-                            crf: req.svt_crf,
-                            threads: req.svt_threads,
-                            lp: req.svt_lp,
-                        },
-                    };
+                    let enc_cfg = crate::compress::EncoderConfig::from_request(&req);
                     pipeline::compress_all_mp4(
                         &src,
                         &out,
@@ -441,19 +441,7 @@ svt_threads,
                 }
                 AppAction::FullPipeline => {
                     let _ = tx.send(UiMessage::Log("--- full pipeline ---".into()));
-                    let enc_cfg = match req.encoder {
-                        EncoderType::Vaapi => crate::compress::EncoderConfig::Vaapi {
-                            device: req.device.clone(),
-                            target_bitrate: req.vaapi_target_bitrate,
-                            max_bitrate: req.vaapi_max_bitrate,
-                        },
-                        EncoderType::SvtAv1 => crate::compress::EncoderConfig::SvtAv1 {
-                            preset: req.svt_preset,
-                            crf: req.svt_crf,
-                            threads: req.svt_threads,
-                            lp: req.svt_lp,
-                        },
-                    };
+                    let enc_cfg = crate::compress::EncoderConfig::from_request(&req);
                     pipeline::full_pipeline(
                         &req.root,
                         &enc_cfg,
@@ -474,7 +462,7 @@ svt_threads,
             match result {
                 Ok(summary) => {
                     let _ = tx.send(UiMessage::Log(format!("=== {} ===", summary)));
-                    let _ = tx.send(UiMessage::Done { summary });
+                    let _ = tx.send(UiMessage::Done);
                 }
                 Err(crate::error::FlowError::Cancelled) => {
                     let _ = tx.send(UiMessage::Cancelled);
@@ -491,8 +479,8 @@ svt_threads,
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("◆ Flow");
                 ui.separator();
@@ -526,127 +514,151 @@ svt_threads,
         });
     }
 
-    fn render_sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("sidebar")
-            .default_width(320.0)
-            .show(ctx, |ui| {
+    /// VAAPI device + bitrate controls (shared by sidebar and compress dialog).
+    fn render_vaapi_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label("Device:");
+        ui.text_edit_singleline(&mut self.device);
+        ui.horizontal(|ui| {
+            ui.label("Target bitrate (Mbps):");
+            ui.add(
+                egui::DragValue::new(&mut self.vaapi_target_bitrate)
+                    .range(0.5..=200.0)
+                    .speed(0.5)
+                    .clamp_existing_to_range(true),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Max bitrate (Mbps):");
+            ui.add(
+                egui::DragValue::new(&mut self.vaapi_max_bitrate)
+                    .range(0.5..=200.0)
+                    .speed(0.5)
+                    .clamp_existing_to_range(true),
+            );
+        });
+    }
+
+    /// SVT-AV1 preset/crf/threads/lp controls (shared by sidebar and dialog).
+    fn render_svt_settings(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Preset:");
+            ui.add(egui::Slider::new(&mut self.svt_preset, 0..=13));
+        });
+        ui.horizontal(|ui| {
+            ui.label("CRF:");
+            ui.add(egui::Slider::new(&mut self.svt_crf, 0..=63));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Threads:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.svt_threads)
+                    .desired_width(80.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("LP:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.svt_lp)
+                    .desired_width(80.0),
+            );
+        });
+        if let Ok(n) = self.svt_threads.trim().parse::<i32>() {
+            if n <= 0 {
+                self.svt_threads.clear();
+            }
+        }
+        if let Ok(n) = self.svt_lp.trim().parse::<i32>() {
+            if n <= 0 {
+                self.svt_lp.clear();
+            }
+        }
+    }
+
+    /// Codec mode combo box; `salt` keeps the egui id unique per call site.
+    fn render_codec_mode_picker(&mut self, ui: &mut egui::Ui, salt: &str) {
+        let mode_str = match self.codec_mode {
+            CodecMode::NonAv1 => "non_av1",
+            CodecMode::HevcOnly => "hevc_only",
+        };
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(mode_str)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut self.codec_mode,
+                    CodecMode::NonAv1,
+                    "non_av1 (all MP4)",
+                );
+                ui.selectable_value(
+                    &mut self.codec_mode,
+                    CodecMode::HevcOnly,
+                    "hevc_only (H265 only)",
+                );
+            });
+    }
+
+    /// Encoder type combo box; `salt` keeps the egui id unique per call site.
+    fn render_encoder_picker(&mut self, ui: &mut egui::Ui, salt: &str) {
+        let enc_str = match self.encoder {
+            EncoderType::Vaapi => "VAAPI (HW)",
+            EncoderType::SvtAv1 => "SVT-AV1 (SW)",
+        };
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(enc_str)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut self.encoder,
+                    EncoderType::Vaapi,
+                    "VAAPI (HW)",
+                );
+                ui.selectable_value(
+                    &mut self.encoder,
+                    EncoderType::SvtAv1,
+                    "SVT-AV1 (SW)",
+                );
+            });
+    }
+
+    fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("sidebar")
+            .default_size(320.0)
+            .show(ui, |ui| {
                 ui.heading("Settings");
                 ui.separator();
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label("Root:");
-                        ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut self.root);
-                            if ui.button("Browse").clicked() {
-                                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                                    self.root = path.display().to_string();
+                        // Settings are disabled while a task is running:
+                        // edits would not take effect and only mislead.
+                        ui.add_enabled_ui(!self.running, |ui| {
+                            ui.label("Root:");
+                            ui.horizontal(|ui| {
+                                ui.text_edit_singleline(&mut self.root);
+                                if ui.button("Browse").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                        self.root = path.display().to_string();
+                                    }
                                 }
+                            });
+
+                            if self.encoder == EncoderType::Vaapi {
+                                self.render_vaapi_settings(ui);
                             }
+
+                            ui.checkbox(&mut self.dry_run, "Dry Run");
+
+                            ui.label("Codec:");
+                            self.render_codec_mode_picker(ui, "codec_mode");
+
+                            ui.label("Encoder:");
+                            self.render_encoder_picker(ui, "encoder_type");
+
+                            if self.encoder == EncoderType::SvtAv1 {
+                                self.render_svt_settings(ui);
+                            }
+
+                            ui.checkbox(&mut self.keep_original, "Keep Originals");
                         });
-
-                        if self.encoder == EncoderType::Vaapi {
-                            ui.label("Device:");
-                            ui.text_edit_singleline(&mut self.device);
-                            ui.horizontal(|ui| {
-                                ui.label("Target bitrate (Mbps):");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.vaapi_target_bitrate)
-                                        .range(0.5..=200.0)
-                                        .speed(0.5)
-                                        .clamp_existing_to_range(true),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Max bitrate (Mbps):");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.vaapi_max_bitrate)
-                                        .range(0.5..=200.0)
-                                        .speed(0.5)
-                                        .clamp_existing_to_range(true),
-                                );
-                            });
-                        }
-
-                        ui.checkbox(&mut self.dry_run, "Dry Run");
-
-                        ui.label("Codec:");
-                        let mode_str = match self.codec_mode {
-                            CodecMode::NonAv1 => "non_av1",
-                            CodecMode::HevcOnly => "hevc_only",
-                        };
-                        egui::ComboBox::from_id_salt("codec_mode")
-                            .selected_text(mode_str)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.codec_mode,
-                                    CodecMode::NonAv1,
-                                    "non_av1 (all MP4)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.codec_mode,
-                                    CodecMode::HevcOnly,
-                                    "hevc_only (H265 only)",
-                                );
-                            });
-
-                        ui.label("Encoder:");
-                        let enc_str = match self.encoder {
-                            EncoderType::Vaapi => "VAAPI (HW)",
-                            EncoderType::SvtAv1 => "SVT-AV1 (SW)",
-                        };
-                        egui::ComboBox::from_id_salt("encoder_type")
-                            .selected_text(enc_str)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.encoder,
-                                    EncoderType::Vaapi,
-                                    "VAAPI (HW)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.encoder,
-                                    EncoderType::SvtAv1,
-                                    "SVT-AV1 (SW)",
-                                );
-                            });
-
-                        if self.encoder == EncoderType::SvtAv1 {
-                            ui.horizontal(|ui| {
-                                ui.label("Preset:");
-                                ui.add(egui::Slider::new(&mut self.svt_preset, 0..=13));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("CRF:");
-                                ui.add(egui::Slider::new(&mut self.svt_crf, 0..=63));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Threads:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.svt_threads)
-                                        .desired_width(80.0),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("LP:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.svt_lp)
-                                        .desired_width(80.0),
-                                );
-                            });
-                            if let Ok(n) = self.svt_threads.trim().parse::<i32>() {
-                                if n <= 0 {
-                                    self.svt_threads.clear();
-                                }
-                            }
-                            if let Ok(n) = self.svt_lp.trim().parse::<i32>() {
-                                if n <= 0 {
-                                    self.svt_lp.clear();
-                                }
-                            }
-                        }
-
-                        ui.checkbox(&mut self.keep_original, "Keep Originals");
 
                         ui.separator();
                         ui.heading("Actions");
@@ -698,9 +710,9 @@ svt_threads,
             });
     }
 
-    fn render_main(&mut self, ctx: &egui::Context) {
+    fn render_main(&mut self, ui: &mut egui::Ui) {
         // Bottom action bar — always visible
-        egui::TopBottomPanel::bottom("action_bar").show(ctx, |ui| {
+        egui::Panel::bottom("action_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if self.running {
                     if ui
@@ -734,7 +746,7 @@ svt_threads,
             });
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             // Progress section
             if self.progress.total > 0 {
                 ui.heading("Progress");
@@ -749,16 +761,23 @@ svt_threads,
                 );
 
                 if self.progress.file_total > 0 {
-                    let fpct = (self.progress.file_current as f32
-                        / self.progress.file_total as f32)
-                        .min(1.0);
+                    // Per-file encode progress reported by ffmpeg
+                    // (-progress pipe:1), as a fraction of the duration.
+                    let fpct = if self.progress.file_total_us > 0 {
+                        (self.progress.file_ts_us as f32
+                            / self.progress.file_total_us as f32)
+                            .min(1.0)
+                    } else {
+                        0.0
+                    };
                     ui.add(
                         egui::ProgressBar::new(fpct)
                             .text(format!(
-                                "Compressing {} ({}/{})",
+                                "Compressing {} ({}/{}) — {:.0}%",
                                 self.progress.detail,
                                 self.progress.file_current,
-                                self.progress.file_total
+                                self.progress.file_total,
+                                fpct * 100.0
                             ))
                             .fill(egui::Color32::from_rgb(245, 158, 11))
                             .desired_width(ui.available_width()),
@@ -856,7 +875,7 @@ svt_threads,
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(ui.ctx().screen_rect().height() * 0.8)
+                    .max_height(ui.ctx().content_rect().height() * 0.8)
                     .show(ui, |ui| {
                 ui.label("Source directory:");
                 ui.text_edit_singleline(&mut self.compress_source);
@@ -865,101 +884,17 @@ svt_threads,
                 ui.text_edit_singleline(&mut self.compress_output);
 
                 ui.label("Codec mode:");
-                let mode_str = match self.codec_mode {
-                    CodecMode::NonAv1 => "non_av1",
-                    CodecMode::HevcOnly => "hevc_only",
-                };
-                egui::ComboBox::from_id_salt("dialog_codec_mode")
-                    .selected_text(mode_str)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.codec_mode,
-                            CodecMode::NonAv1,
-                            "non_av1 (all MP4)",
-                        );
-                        ui.selectable_value(
-                            &mut self.codec_mode,
-                            CodecMode::HevcOnly,
-                            "hevc_only (H265 only)",
-                        );
-                    });
+                self.render_codec_mode_picker(ui, "dialog_codec_mode");
 
                 ui.label("Encoder:");
-                let enc_str = match self.encoder {
-                    EncoderType::Vaapi => "VAAPI (HW)",
-                    EncoderType::SvtAv1 => "SVT-AV1 (SW)",
-                };
-                egui::ComboBox::from_id_salt("dialog_encoder_type")
-                    .selected_text(enc_str)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.encoder,
-                            EncoderType::Vaapi,
-                            "VAAPI (HW)",
-                        );
-                        ui.selectable_value(
-                            &mut self.encoder,
-                            EncoderType::SvtAv1,
-                            "SVT-AV1 (SW)",
-                        );
-                    });
+                self.render_encoder_picker(ui, "dialog_encoder_type");
 
                 if self.encoder == EncoderType::Vaapi {
-                    ui.label("Device:");
-                    ui.text_edit_singleline(&mut self.device);
-                    ui.horizontal(|ui| {
-                        ui.label("Target bitrate (Mbps):");
-                        ui.add(
-                            egui::DragValue::new(&mut self.vaapi_target_bitrate)
-                                .range(0.5..=200.0)
-                                .speed(0.5)
-                                .clamp_existing_to_range(true),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Max bitrate (Mbps):");
-                        ui.add(
-                            egui::DragValue::new(&mut self.vaapi_max_bitrate)
-                                .range(0.5..=200.0)
-                                .speed(0.5)
-                                .clamp_existing_to_range(true),
-                        );
-                    });
+                    self.render_vaapi_settings(ui);
                 }
 
                 if self.encoder == EncoderType::SvtAv1 {
-                    ui.horizontal(|ui| {
-                        ui.label("Preset:");
-                        ui.add(egui::Slider::new(&mut self.svt_preset, 0..=13));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("CRF:");
-                        ui.add(egui::Slider::new(&mut self.svt_crf, 0..=63));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Threads:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.svt_threads)
-                                .desired_width(80.0),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("LP:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.svt_lp)
-                                .desired_width(80.0),
-                        );
-                    });
-                    if let Ok(n) = self.svt_threads.trim().parse::<i32>() {
-                        if n <= 0 {
-                            self.svt_threads.clear();
-                        }
-                    }
-                    if let Ok(n) = self.svt_lp.trim().parse::<i32>() {
-                        if n <= 0 {
-                            self.svt_lp.clear();
-                        }
-                    }
+                    self.render_svt_settings(ui);
                 }
 
                 ui.checkbox(&mut self.keep_original, "Keep original files");
@@ -1018,7 +953,7 @@ svt_threads,
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(ui.ctx().screen_rect().height() * 0.8)
+                    .max_height(ui.ctx().content_rect().height() * 0.8)
                     .show(ui, |ui| {
                 ui.label("Scan directory (leave empty for root):");
                 ui.text_edit_singleline(&mut self.index_scan_root);
@@ -1049,17 +984,18 @@ svt_threads,
 }
 
 impl eframe::App for FlowApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.process_messages();
 
-        self.render_top_bar(ctx);
-        self.render_sidebar(ctx);
-        self.render_main(ctx);
-        self.render_compress_dialog(ctx);
-        self.render_index_dialog(ctx);
+        self.render_top_bar(ui);
+        self.render_sidebar(ui);
+        self.render_main(ui);
+        self.render_compress_dialog(ui.ctx());
+        self.render_index_dialog(ui.ctx());
 
         if self.running {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 }

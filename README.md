@@ -6,9 +6,9 @@ Built with [egui](https://github.com/emilk/egui) and [eframe](https://github.com
 
 ## Features
 
-- **Sort** — Organize files by extension into `MP4/`, `LRF/`, `OTHER/` directories
+- **Sort** — Organize files by extension into `MP4/`, `PREVIEW/`, `OTHER/` directories
 - **Filter** — Quarantine low-quality videos (duration ≤ 3 s) into `LOW_QUALITY/`
-- **Compress** — Transcode video to AV1 via VAAPI (hardware) or SVT-AV1 (software), preserving HDR/10-bit metadata and timestamps
+- **Compress** — Transcode video to AV1 via VAAPI (hardware) or SVT-AV1 (software), preserving 10-bit depth, static color metadata (primaries/transfer/colorspace/range) and timestamps
 - **Index** — Create BLAKE3 hash indexes for deduplication
 - **Full Pipeline** — Run all steps sequentially with a single click
 
@@ -67,7 +67,7 @@ Launch the GUI and select a root directory. Choose an action from the sidebar:
 
 | Action | Description |
 |---|---|
-| **Sort** | Move files into `MP4/`, `LRF/`, `OTHER/` by extension |
+| **Sort** | Move files into `MP4/`, `PREVIEW/`, `OTHER/` by extension |
 | **Filter** | Move short videos (≤ 3 s) into `LOW_QUALITY/` |
 | **Compress** | Transcode eligible videos to AV1; output goes to source dir or a separate `_C` dir |
 | **Index** | Scan a directory and build a `.b3` BLAKE3 index file |
@@ -80,7 +80,7 @@ Launch the GUI and select a root directory. Choose an action from the sidebar:
 | **Dry Run** | Preview operations without modifying files |
 | **Encoder** | `VAAPI` (hardware, via `/dev/dri/renderD128`) or `SVT-AV1` (software) |
 | **Codec Mode** | `non_av1` — transcode everything that isn't AV1; `hevc_only` — transcode only H.265/HEVC |
-| **Keep Originals** | Preserve source files alongside compressed `.av1.mp4` companions |
+| **Keep Originals** | Preserve source files alongside compressed `_av1.mp4` companions |
 
 ### SVT-AV1 options
 
@@ -101,4 +101,4 @@ When using the software encoder:
 
 ## License
 
-[MIT](LICENSE)
+[Apache 2.0](LICENSE)

@@ -13,22 +13,4 @@ impl std::fmt::Display for FlowError {
     }
 }
 
-impl From<String> for FlowError {
-    fn from(s: String) -> Self {
-        if s == "cancelled" {
-            FlowError::Cancelled
-        } else {
-            FlowError::Other(s)
-        }
-    }
-}
-
-impl From<&str> for FlowError {
-    fn from(s: &str) -> Self {
-        if s == "cancelled" {
-            FlowError::Cancelled
-        } else {
-            FlowError::Other(s.to_string())
-        }
-    }
-}
+impl std::error::Error for FlowError {}

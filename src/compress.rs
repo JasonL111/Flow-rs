@@ -17,6 +17,24 @@ pub enum EncoderConfig {
     SvtAv1 { preset: u32, crf: u32, threads: Option<u32>, lp: Option<u32> },
 }
 
+impl EncoderConfig {
+    pub fn from_request(req: &crate::messages::ActionRequest) -> Self {
+        match req.encoder {
+            crate::messages::EncoderType::Vaapi => EncoderConfig::Vaapi {
+                device: req.device.clone(),
+                target_bitrate: req.vaapi_target_bitrate,
+                max_bitrate: req.vaapi_max_bitrate,
+            },
+            crate::messages::EncoderType::SvtAv1 => EncoderConfig::SvtAv1 {
+                preset: req.svt_preset,
+                crf: req.svt_crf,
+                threads: req.svt_threads,
+                lp: req.svt_lp,
+            },
+        }
+    }
+}
+
 pub fn should_compress_codec(codec: Option<&str>, codec_mode: &str) -> (bool, String) {
     let Some(codec) = codec else {
         return (false, "unknown codec".into());
@@ -73,8 +91,6 @@ fn build_compress_cmd(
         "0:v:0".to_string(),
         "-map".to_string(),
         "0:a?".to_string(),
-        "-map".to_string(),
-        "0:t?".to_string(),
         "-map".to_string(),
         "0:s?".to_string(),
         "-vf".to_string(),
@@ -153,8 +169,6 @@ fn build_compress_cmd_svt_av1(
         "0:v:0".to_string(),
         "-map".to_string(),
         "0:a?".to_string(),
-        "-map".to_string(),
-        "0:t?".to_string(),
         "-map".to_string(),
         "0:s?".to_string(),
         "-vf".to_string(),
@@ -406,7 +420,10 @@ pub fn compress_mp4(
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim().to_string();
                 if !trimmed.is_empty() {
-                    let mut buf = stderr_lines_clone.lock().unwrap();
+                    let mut buf = match stderr_lines_clone.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
                     buf.push(trimmed);
                     if buf.len() > STDERR_MAX_LINES {
                         let excess = buf.len() - STDERR_MAX_LINES;
@@ -544,7 +561,7 @@ pub fn compress_mp4(
                 fs::copy(file_path, &final_path)
                     .map_err(|e| crate::error::FlowError::Other(format!("copy failed: {}", e)))?;
             } else if output_dir != file_path.parent().unwrap_or(Path::new(".")) {
-                fs::rename(file_path, &final_path)
+                crate::utils::rename_no_overwrite(file_path, &final_path)
                     .map_err(|e| crate::error::FlowError::Other(format!("rename failed: {}", e)))?;
             }
 

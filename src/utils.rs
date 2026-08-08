@@ -15,7 +15,6 @@ pub const INDEX_NAME: &str = ".b3";
 pub const SIZE_KEEP_RATIO: f64 = 0.90;
 pub const COMPRESSED_TAG: &str = "_av1";
 pub const NOT_COMPRESSED_TAG: &str = "_oth";
-pub const STORED_TAGS: &[&str] = &[COMPRESSED_TAG, NOT_COMPRESSED_TAG];
 
 pub fn sanitize_cli_path(path: &Path) -> PathBuf {
     let s = path.as_os_str().to_string_lossy();
@@ -54,6 +53,12 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 pub fn is_forbidden_path(path: &Path) -> bool {
     let path = normalize_path(path);
+    // The filesystem root itself matches no FORBIDDEN_ROOTS entry
+    // ("/" != "/proc" and "/" does not start with "/proc/"), but operating
+    // on it would be catastrophic, so refuse it explicitly.
+    if path == Path::new("/") {
+        return true;
+    }
     let path_str = path.to_string_lossy();
     for forbidden in FORBIDDEN_ROOTS {
         if path_str == *forbidden || path_str.starts_with(&format!("{}/", forbidden)) {
@@ -115,16 +120,14 @@ pub fn oth_companion_path(source: &Path, output_dir: &Path) -> PathBuf {
 }
 
 pub fn is_compressed_output(file_path: &Path) -> bool {
-    file_path
+    // Match the tag only as a stem suffix (companion files are named
+    // "{stem}_av1.{ext}"), so files that merely contain the substring in
+    // the middle (e.g. "my_av1_party.mp4") are not mistaken for output.
+    let stem = file_path
         .file_stem()
         .unwrap_or_default()
-        .to_string_lossy()
-        .contains(COMPRESSED_TAG)
-        || file_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .contains(NOT_COMPRESSED_TAG)
+        .to_string_lossy();
+    stem.ends_with(COMPRESSED_TAG) || stem.ends_with(NOT_COMPRESSED_TAG)
 }
 
 pub fn resolve_path(path_str: &str) -> PathBuf {
@@ -198,6 +201,11 @@ fn walk_dir(
             if skip_dirs.contains(name.as_str()) {
                 continue;
             }
+            // Prune forbidden subtrees (defense in depth: e.g. /proc, /sys)
+            // even if the root itself was allowed through.
+            if is_forbidden_path(&path) {
+                continue;
+            }
             if path != *root && !include_managed && is_managed_path(&path, root) {
                 continue;
             }
@@ -257,12 +265,36 @@ pub fn verify_same_file(file_path: &Path, original_dev: u64, original_ino: u64) 
     }
 }
 
+/// Rename `src` to `dst` without ever overwriting an existing `dst`.
+///
+/// `fs::rename` on Unix silently replaces an existing destination, which
+/// makes the usual "check exists() then rename" pattern racy. link(2) is
+/// used instead: it fails with EEXIST if `dst` already exists, so claiming
+/// the destination name is atomic. Unlinking the source then completes the
+/// move. Like rename(2), this requires both paths to be on the same
+/// filesystem (all call sites move within one root/output tree).
+pub fn rename_no_overwrite(src: &Path, dst: &Path) -> Result<(), crate::error::FlowError> {
+    fs::hard_link(src, dst).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            crate::error::FlowError::Other(format!(
+                "destination already exists: {}",
+                dst.display()
+            ))
+        } else {
+            crate::error::FlowError::Other(format!("rename failed: {}", e))
+        }
+    })?;
+    fs::remove_file(src)
+        .map_err(|e| crate::error::FlowError::Other(format!("remove source failed: {}", e)))?;
+    Ok(())
+}
+
 pub fn move_file(src: &Path, dst_dir: &Path, b3sum_available: bool) -> Result<PathBuf, crate::error::FlowError> {
     fs::create_dir_all(dst_dir).map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
 
     let exact = dst_dir.join(src.file_name().unwrap_or_default());
     if !exact.exists() {
-        fs::rename(src, &exact).map_err(|e| crate::error::FlowError::Other(format!("rename failed: {}", e)))?;
+        rename_no_overwrite(src, &exact)?;
         return Ok(exact);
     }
 
@@ -274,7 +306,7 @@ pub fn move_file(src: &Path, dst_dir: &Path, b3sum_available: bool) -> Result<Pa
     }
 
     let final_path = unique_destination(dst_dir, src, false);
-    fs::rename(src, &final_path).map_err(|e| crate::error::FlowError::Other(format!("rename failed: {}", e)))?;
+    rename_no_overwrite(src, &final_path)?;
     Ok(final_path)
 }
 
@@ -322,26 +354,6 @@ fn find_duplicate(dst_dir: &Path, src: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn validate_path(path_str: &str, allowed_root: &Path) -> Result<PathBuf, crate::error::FlowError> {
-    let path = resolve_path(path_str);
-    let allowed = allowed_root
-        .canonicalize()
-        .map_err(|e| crate::error::FlowError::Other(format!("cannot resolve root: {}", e)))?;
-    let resolved = path
-        .canonicalize()
-        .map_err(|e| crate::error::FlowError::Other(format!("cannot resolve path: {}", e)))?;
-    resolved
-        .strip_prefix(&allowed)
-        .map_err(|_| {
-            crate::error::FlowError::Other(format!(
-                "path '{}' outside root '{}'",
-                resolved.display(),
-                allowed.display()
-            ))
-        })?;
-    Ok(resolved)
-}
-
 pub fn validate_device(device: &str) -> Result<(), crate::error::FlowError> {
     let re = regex::Regex::new(r"^/dev/dri/renderD\d+$").unwrap();
     if !re.is_match(device) {
@@ -351,4 +363,139 @@ pub fn validate_device(device: &str) -> Result<(), crate::error::FlowError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_path_collapses_dot_segments() {
+        assert_eq!(normalize_path(Path::new("/a/b/../c")), PathBuf::from("/a/c"));
+        assert_eq!(normalize_path(Path::new("/usr/../proc")), PathBuf::from("/proc"));
+        assert_eq!(normalize_path(Path::new("./x/./y")), PathBuf::from("x/y"));
+        assert_eq!(normalize_path(Path::new("")), PathBuf::from("."));
+    }
+
+    #[test]
+    fn forbidden_path_catches_root_and_system_dirs() {
+        assert!(is_forbidden_path(Path::new("/")));
+        assert!(is_forbidden_path(Path::new("//")));
+        assert!(is_forbidden_path(Path::new("/proc")));
+        assert!(is_forbidden_path(Path::new("/proc/1/status")));
+        assert!(is_forbidden_path(Path::new("/usr/../proc")));
+        assert!(is_forbidden_path(Path::new("/tmp/x")));
+    }
+
+    #[test]
+    fn forbidden_path_allows_user_dirs() {
+        assert!(!is_forbidden_path(Path::new("/data")));
+        assert!(!is_forbidden_path(Path::new("/mnt/disk1")));
+        assert!(!is_forbidden_path(Path::new("/home/jay/videos")));
+        assert!(!is_forbidden_path(Path::new("relative/dir")));
+        assert!(!is_forbidden_path(Path::new(".")));
+    }
+
+    #[test]
+    fn compressed_output_matches_suffix_only() {
+        assert!(is_compressed_output(Path::new("/x/video_av1.mp4")));
+        assert!(is_compressed_output(Path::new("/x/video_oth.mkv")));
+        assert!(!is_compressed_output(Path::new("/x/my_av1_party.mp4")));
+        assert!(!is_compressed_output(Path::new("/x/av1_notes.mp4")));
+        assert!(!is_compressed_output(Path::new("/x/video.mp4")));
+    }
+
+    #[test]
+    fn managed_path_detects_sorted_dirs() {
+        let root = Path::new("/data/root");
+        assert!(is_managed_path(Path::new("/data/root/MP4/a.mp4"), root));
+        assert!(is_managed_path(Path::new("/data/root/PREVIEW/a.lrf"), root));
+        assert!(is_managed_path(Path::new("/data/root/LOW_QUALITY/a.mp4"), root));
+        assert!(!is_managed_path(Path::new("/data/root/random/a.mp4"), root));
+        assert!(!is_managed_path(Path::new("/elsewhere/MP4/a.mp4"), root));
+    }
+
+    #[test]
+    fn unique_destination_picks_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = Path::new("/video.mp4");
+        let first = unique_destination(dir.path(), src, false);
+        assert_eq!(first, dir.path().join("video.mp4"));
+        fs::write(&first, b"x").unwrap();
+        let second = unique_destination(dir.path(), src, false);
+        assert_eq!(second, dir.path().join("video__1.mp4"));
+    }
+
+    #[test]
+    fn rename_no_overwrite_moves_and_never_clobbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.bin");
+        let dst = dir.path().join("b.bin");
+        fs::write(&src, b"new").unwrap();
+        rename_no_overwrite(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+
+        // Existing destination must survive; source must stay put.
+        let src2 = dir.path().join("c.bin");
+        fs::write(&src2, b"incoming").unwrap();
+        let err = rename_no_overwrite(&src2, &dst).unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        assert_eq!(fs::read(&src2).unwrap(), b"incoming");
+    }
+
+    #[test]
+    fn move_file_moves_and_deduplicates_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let f1 = src_dir.join("v.mp4");
+        fs::write(&f1, b"aaa").unwrap();
+        let moved = move_file(&f1, &dst_dir, false).unwrap();
+        assert_eq!(moved, dst_dir.join("v.mp4"));
+        assert!(!f1.exists());
+
+        // Name clash with different content (b3sum disabled): renamed to __1,
+        // the pre-existing file is never overwritten.
+        let f2 = src_dir.join("v.mp4");
+        fs::write(&f2, b"bbb").unwrap();
+        let moved2 = move_file(&f2, &dst_dir, false).unwrap();
+        assert_eq!(moved2, dst_dir.join("v__1.mp4"));
+        assert_eq!(fs::read(dst_dir.join("v.mp4")).unwrap(), b"aaa");
+        assert_eq!(fs::read(&moved2).unwrap(), b"bbb");
+    }
+
+    #[test]
+    fn iter_files_respects_managed_dirs_and_extensions() {
+        // Cannot use the system temp dir here: /tmp is on the forbidden
+        // list, and walk_dir prunes forbidden subtrees while descending.
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(sorted_dirs::MP4)).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.mp4"), b"x").unwrap();
+        fs::write(root.join("sub/b.mkv"), b"x").unwrap();
+        fs::write(root.join(format!("{}/c.mp4", sorted_dirs::MP4)), b"x").unwrap();
+        fs::write(root.join("note.log"), b"x").unwrap();
+
+        let files = iter_files(root, false, &HashSet::new(), &HashSet::new());
+        assert_eq!(files.len(), 2);
+
+        let all = iter_files(root, true, &HashSet::new(), &HashSet::new());
+        assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn sanitize_cli_path_escapes_leading_dash() {
+        assert_eq!(
+            sanitize_cli_path(Path::new("-v.mp4")),
+            PathBuf::from("./-v.mp4")
+        );
+        assert_eq!(sanitize_cli_path(Path::new("v.mp4")), PathBuf::from("v.mp4"));
+    }
 }

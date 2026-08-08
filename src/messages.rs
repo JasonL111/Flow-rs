@@ -15,9 +15,7 @@ pub enum UiMessage {
         filename: String,
     },
     Log(String),
-    Done {
-        summary: String,
-    },
+    Done,
     Error(String),
     Cancelled,
 }
@@ -73,15 +71,6 @@ pub enum EncoderType {
     SvtAv1,
 }
 
-impl EncoderType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            EncoderType::Vaapi => "vaapi",
-            EncoderType::SvtAv1 => "svt_av1",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct ProgressState {
     pub current: u32,
@@ -89,5 +78,7 @@ pub struct ProgressState {
     pub detail: String,
     pub file_current: u32,
     pub file_total: u32,
+    pub file_ts_us: u64,
+    pub file_total_us: u64,
 }
 
