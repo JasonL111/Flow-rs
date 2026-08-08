@@ -9,8 +9,8 @@ use crate::index::sync_blake3_index;
 use crate::messages::UiMessage;
 use crate::probe::{ffprobe_duration, ffprobe_video_codec};
 use crate::utils::{
-    self, compressed_companion_path, is_compressed_output, sorted_dirs, unique_destination,
-    VIDEO_EXTS,
+    self, compressed_companion_path, is_compressed_output, oth_companion_path, sorted_dirs,
+    unique_destination, VIDEO_EXTS,
 };
 
 pub fn sort_by_extension(
@@ -334,6 +334,27 @@ pub fn compress_all_mp4(
                     file_path.display(),
                     companion
                         .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                )));
+                let _ = tx.send(UiMessage::Progress {
+                    current: idx as u32 + 1,
+                    total,
+                    detail: file_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string(),
+                });
+                continue;
+            }
+
+            let oth = oth_companion_path(file_path, output_dir);
+            if oth.exists() {
+                let _ = tx.send(UiMessage::Log(format!(
+                    "skipped: {} (companion exists: {})",
+                    file_path.display(),
+                    oth.file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
                 )));

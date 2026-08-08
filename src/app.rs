@@ -22,6 +22,8 @@ pub struct FlowApp {
     // Config
     root: String,
     device: String,
+    vaapi_target_bitrate: f64,
+    vaapi_max_bitrate: f64,
     dry_run: bool,
     codec_mode: CodecMode,
     keep_original: bool,
@@ -77,6 +79,8 @@ impl Default for FlowApp {
         Self {
             root,
             device,
+            vaapi_target_bitrate: 36.0,
+            vaapi_max_bitrate: 46.0,
             dry_run: false,
             codec_mode: CodecMode::NonAv1,
             keep_original: true,
@@ -312,6 +316,8 @@ impl FlowApp {
         let cancel = self.cancel_flag.clone();
         let action = self.selected_action;
         let device = self.device.clone();
+        let vaapi_target_bitrate = self.vaapi_target_bitrate;
+        let vaapi_max_bitrate = self.vaapi_max_bitrate;
         let dry_run = self.dry_run;
         let keep_original = self.keep_original;
         let codec_mode = self.codec_mode;
@@ -348,6 +354,8 @@ impl FlowApp {
                 action,
                 root: root.clone(),
                 device: device.clone(),
+                vaapi_target_bitrate: vaapi_target_bitrate.clone(),
+                vaapi_max_bitrate: vaapi_max_bitrate.clone(),
                 dry_run,
                 compress_source: if compress_source.is_empty() {
                     None
@@ -404,6 +412,8 @@ svt_threads,
                     let enc_cfg = match req.encoder {
                         EncoderType::Vaapi => crate::compress::EncoderConfig::Vaapi {
                             device: req.device.clone(),
+                            target_bitrate: req.vaapi_target_bitrate,
+                            max_bitrate: req.vaapi_max_bitrate,
                         },
                         EncoderType::SvtAv1 => crate::compress::EncoderConfig::SvtAv1 {
                             preset: req.svt_preset,
@@ -434,6 +444,8 @@ svt_threads,
                     let enc_cfg = match req.encoder {
                         EncoderType::Vaapi => crate::compress::EncoderConfig::Vaapi {
                             device: req.device.clone(),
+                            target_bitrate: req.vaapi_target_bitrate,
+                            max_bitrate: req.vaapi_max_bitrate,
                         },
                         EncoderType::SvtAv1 => crate::compress::EncoderConfig::SvtAv1 {
                             preset: req.svt_preset,
@@ -487,7 +499,10 @@ svt_threads,
                 ui.label(format!("root: {}", self.root));
                 ui.separator();
                 ui.label(format!("encoder: {}", match self.encoder {
-                    EncoderType::Vaapi => format!("VAAPI({})", self.device),
+                    EncoderType::Vaapi => format!(
+                    "VAAPI({},{:.1}M/{:.1}M)",
+                    self.device, self.vaapi_target_bitrate, self.vaapi_max_bitrate
+                ),
                     EncoderType::SvtAv1 => {
                         let mut s = format!("SVT-AV1(preset={},crf={}", self.svt_preset, self.svt_crf);
                         if let Some(n) = self.svt_threads.trim().parse::<u32>().ok().filter(|&n| n > 0) {
@@ -534,6 +549,24 @@ svt_threads,
                         if self.encoder == EncoderType::Vaapi {
                             ui.label("Device:");
                             ui.text_edit_singleline(&mut self.device);
+                            ui.horizontal(|ui| {
+                                ui.label("Target bitrate (Mbps):");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.vaapi_target_bitrate)
+                                        .range(0.5..=200.0)
+                                        .speed(0.5)
+                                        .clamp_existing_to_range(true),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Max bitrate (Mbps):");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.vaapi_max_bitrate)
+                                        .range(0.5..=200.0)
+                                        .speed(0.5)
+                                        .clamp_existing_to_range(true),
+                                );
+                            });
                         }
 
                         ui.checkbox(&mut self.dry_run, "Dry Run");
@@ -871,6 +904,29 @@ svt_threads,
                         );
                     });
 
+                if self.encoder == EncoderType::Vaapi {
+                    ui.label("Device:");
+                    ui.text_edit_singleline(&mut self.device);
+                    ui.horizontal(|ui| {
+                        ui.label("Target bitrate (Mbps):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.vaapi_target_bitrate)
+                                .range(0.5..=200.0)
+                                .speed(0.5)
+                                .clamp_existing_to_range(true),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Max bitrate (Mbps):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.vaapi_max_bitrate)
+                                .range(0.5..=200.0)
+                                .speed(0.5)
+                                .clamp_existing_to_range(true),
+                        );
+                    });
+                }
+
                 if self.encoder == EncoderType::SvtAv1 {
                     ui.horizontal(|ui| {
                         ui.label("Preset:");
@@ -1003,7 +1059,7 @@ impl eframe::App for FlowApp {
         self.render_index_dialog(ctx);
 
         if self.running {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 }

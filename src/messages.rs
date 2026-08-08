@@ -36,6 +36,8 @@ pub struct ActionRequest {
     pub action: AppAction,
     pub root: PathBuf,
     pub device: String,
+    pub vaapi_target_bitrate: f64,
+    pub vaapi_max_bitrate: f64,
     pub dry_run: bool,
     pub compress_source: Option<PathBuf>,
     pub compress_output: Option<PathBuf>,

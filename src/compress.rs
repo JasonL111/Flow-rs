@@ -13,7 +13,7 @@ use crate::utils::{
 };
 
 pub enum EncoderConfig {
-    Vaapi { device: String },
+    Vaapi { device: String, target_bitrate: f64, max_bitrate: f64 },
     SvtAv1 { preset: u32, crf: u32, threads: Option<u32>, lp: Option<u32> },
 }
 
@@ -44,6 +44,8 @@ pub fn should_compress_codec(codec: Option<&str>, codec_mode: &str) -> (bool, St
 fn build_compress_cmd(
     file_path: &Path,
     device: &str,
+    target_bitrate: f64,
+    max_bitrate: f64,
     info: &VideoInfo,
     output_path: &Path,
 ) -> Vec<String> {
@@ -82,9 +84,9 @@ fn build_compress_cmd(
         "-rc_mode".to_string(),
         "VBR".to_string(),
         "-b:v".to_string(),
-        "36M".to_string(),
+        format!("{}M", target_bitrate),
         "-maxrate".to_string(),
-        "46M".to_string(),
+        format!("{}M", max_bitrate),
         "-g".to_string(),
         "240".to_string(),
         "-quality".to_string(),
@@ -361,8 +363,8 @@ pub fn compress_mp4(
     };
 
     let cmd = match encoder {
-        EncoderConfig::Vaapi { device } => {
-            build_compress_cmd(file_path, device, &info, &temp_path)
+        EncoderConfig::Vaapi { device, target_bitrate, max_bitrate } => {
+            build_compress_cmd(file_path, device, *target_bitrate, *max_bitrate, &info, &temp_path)
         }
         EncoderConfig::SvtAv1 { preset, crf, threads, lp } => {
             build_compress_cmd_svt_av1(file_path, &info, &temp_path, *preset, *crf, *threads, *lp)
