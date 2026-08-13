@@ -92,8 +92,7 @@ cargo build --release
 
 - **Preset**（0–13）— 数值越小越慢、质量越好；默认 8
 - **CRF**（0–63）— 数值越小质量越好、文件越大；默认 30
-- **Threads** — 固定线程数（可选）
-- **LP** — 线性图像放置 / 并行度（可选）
+- **CPU Limit** — 通过 Linux CPU 亲和性（`taskset -c 0-N-1`）将编码进程限制在最多 *N* 个逻辑 CPU 上运行。留空表示不限制。**这不是** SVT 的 `lp`/`pin`，也不是 FFmpeg 的线程数 — 内核调度器只是阻止 FFmpeg 的线程跑到所选 CPU 范围之外。需要系统安装 `taskset` 工具。
 
 ## 安全性
 

@@ -92,8 +92,7 @@ When using the software encoder:
 
 - **Preset** (0–13) — lower = slower, better quality; default 8
 - **CRF** (0–63) — lower = better quality, larger file; default 30
-- **Threads** — pinned thread count (optional)
-- **LP** — linear photo placing / parallelism (optional)
+- **CPU Limit** — pin the encoder process to at most *N* logical CPUs via Linux CPU affinity (`taskset -c 0-N-1`). Leave empty for no limit. This is **not** SVT `lp`/`pin` or an FFmpeg thread count — the kernel scheduler simply prevents FFmpeg's threads from running outside the chosen CPU range. Requires the `taskset` utility.
 
 ## Safety
 

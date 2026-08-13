@@ -29,8 +29,7 @@ pub struct FlowApp {
     encoder: EncoderType,
     svt_preset: u32,
     svt_crf: u32,
-    svt_threads: String,
-    svt_lp: String,
+    cpu_limit: String,
     mp4_faststart: bool,
     size_keep_ratio: f64,
     compress_source: String,
@@ -88,8 +87,7 @@ impl Default for FlowApp {
             encoder: EncoderType::Vaapi,
             svt_preset: 8,
             svt_crf: 30,
-            svt_threads: String::new(),
-            svt_lp: String::new(),
+            cpu_limit: String::new(),
             mp4_faststart: false,
             size_keep_ratio: DEFAULT_SIZE_KEEP_RATIO,
             compress_source: String::new(),
@@ -349,20 +347,45 @@ impl FlowApp {
         let encoder = self.encoder;
         let svt_preset = self.svt_preset;
         let svt_crf = self.svt_crf;
-        let svt_threads = if self.svt_threads.trim().is_empty() {
+        // CPU affinity is only meaningful for the SVT-AV1 software encoder.
+        // For Sort/Filter/Index or VAAPI we must NOT touch the field, so that
+        // a stale/invalid value left over from a previous encoder choice can
+        // never block unrelated actions from running.
+        let needs_cpu_limit = needs_encoder && self.encoder == EncoderType::SvtAv1;
+        let cpu_limit = if !needs_cpu_limit || self.cpu_limit.trim().is_empty() {
             None
         } else {
-            match self.svt_threads.trim().parse::<u32>() {
-                Ok(n) if n > 0 => Some(n),
-                _ => None,
-            }
-        };
-        let svt_lp = if self.svt_lp.trim().is_empty() {
-            None
-        } else {
-            match self.svt_lp.trim().parse::<u32>() {
-                Ok(n) if n > 0 => Some(n),
-                _ => None,
+            match self.cpu_limit.trim().parse::<u32>() {
+                Ok(n) if n > 0 => {
+                    let available = std::thread::available_parallelism()
+                        .map(|n| n.get() as u32)
+                        .unwrap_or(1);
+                    if n > available {
+                        self.log(
+                            format!(
+                                "CPU limit must be between 1 and {}, got {}",
+                                available, n
+                            ),
+                            LogLevel::Error,
+                        );
+                        return;
+                    }
+                    Some(n)
+                }
+                Ok(_) => {
+                    self.log(
+                        "CPU limit must be a positive integer".to_string(),
+                        LogLevel::Error,
+                    );
+                    return;
+                }
+                Err(_) => {
+                    self.log(
+                        "CPU limit must be a positive integer".to_string(),
+                        LogLevel::Error,
+                    );
+                    return;
+                }
             }
         };
         let mp4_faststart = self.mp4_faststart;
@@ -399,8 +422,7 @@ impl FlowApp {
                 encoder,
                 svt_preset,
                 svt_crf,
-                svt_threads,
-                svt_lp,
+                cpu_limit,
                 mp4_faststart,
                 size_keep_ratio,
                 index_scan_root: if index_scan_root.is_empty() {
@@ -520,19 +542,10 @@ impl FlowApp {
                         EncoderType::SvtAv1 => {
                             let mut s =
                                 format!("SVT-AV1(preset={},crf={}", self.svt_preset, self.svt_crf);
-                            if let Some(n) = self
-                                .svt_threads
-                                .trim()
-                                .parse::<u32>()
-                                .ok()
-                                .filter(|&n| n > 0)
-                            {
-                                s = format!("{},pin={}", s, n);
-                            }
                             if let Some(n) =
-                                self.svt_lp.trim().parse::<u32>().ok().filter(|&n| n > 0)
+                                self.cpu_limit.trim().parse::<u32>().ok().filter(|&n| n > 0)
                             {
-                                s = format!("{},lp={}", s, n);
+                                s = format!("{},cpu={}", s, n);
                             }
                             s.push(')');
                             s
@@ -574,7 +587,7 @@ impl FlowApp {
         });
     }
 
-    /// SVT-AV1 preset/crf/threads/lp controls (shared by sidebar and dialog).
+    /// SVT-AV1 preset/crf/cpu-limit controls (shared by sidebar and dialog).
     fn render_svt_settings(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Preset:");
@@ -585,21 +598,34 @@ impl FlowApp {
             ui.add(egui::Slider::new(&mut self.svt_crf, 0..=63));
         });
         ui.horizontal(|ui| {
-            ui.label("Threads:");
-            ui.add(egui::TextEdit::singleline(&mut self.svt_threads).desired_width(80.0));
+            ui.label("CPU Limit:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cpu_limit)
+                    .desired_width(80.0)
+                    .hint_text("empty = none"),
+            );
         });
-        ui.horizontal(|ui| {
-            ui.label("LP:");
-            ui.add(egui::TextEdit::singleline(&mut self.svt_lp).desired_width(80.0));
-        });
-        if let Ok(n) = self.svt_threads.trim().parse::<i32>() {
-            if n <= 0 {
-                self.svt_threads.clear();
-            }
-        }
-        if let Ok(n) = self.svt_lp.trim().parse::<i32>() {
-            if n <= 0 {
-                self.svt_lp.clear();
+        // Validate input: reject zero, negatives, and non-numeric; also cap to
+        // the system's logical CPU count.
+        let trimmed = self.cpu_limit.trim();
+        if !trimmed.is_empty() {
+            let available = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(1);
+            match trimmed.parse::<u32>() {
+                Ok(0) => {
+                    ui.colored_label(egui::Color32::RED, "CPU limit must be >= 1");
+                }
+                Ok(n) if n > available => {
+                    ui.colored_label(
+                        egui::Color32::RED,
+                        format!("CPU limit must be between 1 and {}", available),
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    ui.colored_label(egui::Color32::RED, "CPU limit must be a positive integer");
+                }
             }
         }
     }

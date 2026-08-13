@@ -23,8 +23,7 @@ pub enum EncoderConfig {
     SvtAv1 {
         preset: u32,
         crf: u32,
-        threads: Option<u32>,
-        lp: Option<u32>,
+        cpu_limit: Option<u32>,
         mp4_faststart: bool,
         size_keep_ratio: f64,
     },
@@ -44,8 +43,7 @@ impl EncoderConfig {
             crate::messages::EncoderType::SvtAv1 => EncoderConfig::SvtAv1 {
                 preset: req.svt_preset,
                 crf: req.svt_crf,
-                threads: req.svt_threads,
-                lp: req.svt_lp,
+                cpu_limit: req.cpu_limit,
                 mp4_faststart: req.mp4_faststart,
                 size_keep_ratio: ratio,
             },
@@ -168,8 +166,6 @@ fn build_compress_cmd_svt_av1(
     output_path: &Path,
     preset: u32,
     crf: u32,
-    threads: Option<u32>,
-    lp: Option<u32>,
     mp4_faststart: bool,
 ) -> Vec<String> {
     let (vfilter, pix_fmt) = if info.is_10bit() {
@@ -209,22 +205,6 @@ fn build_compress_cmd_svt_av1(
         "-pix_fmt".to_string(),
         pix_fmt.to_string(),
     ];
-
-    let mut svt_params = Vec::new();
-    if let Some(n) = threads {
-        if n > 0 {
-            svt_params.push(format!("pin={}", n));
-        }
-    }
-    if let Some(n) = lp {
-        if n > 0 {
-            svt_params.push(format!("lp={}", n));
-        }
-    }
-    if !svt_params.is_empty() {
-        cmd.push("-svtav1-params".to_string());
-        cmd.push(svt_params.join(":"));
-    }
 
     cmd.extend_from_slice(&[
         "-c:a".to_string(),
@@ -461,8 +441,7 @@ pub fn compress_mp4(
         EncoderConfig::SvtAv1 {
             preset,
             crf,
-            threads,
-            lp,
+            cpu_limit: _,
             mp4_faststart,
             size_keep_ratio: _,
         } => build_compress_cmd_svt_av1(
@@ -471,12 +450,22 @@ pub fn compress_mp4(
             &temp_path,
             *preset,
             *crf,
-            *threads,
-            *lp,
             *mp4_faststart,
         ),
     };
     let total_us = ffmpeg_total_us(info.duration);
+
+    // CPU affinity via taskset (Linux only). When cpu_limit is None,
+    // ffmpeg is launched directly, preserving existing behavior.
+    let cpu_limit = match encoder {
+        EncoderConfig::SvtAv1 { cpu_limit, .. } => *cpu_limit,
+        EncoderConfig::Vaapi { .. } => None,
+    };
+
+    let _ = match cpu_limit {
+        Some(n) => tx.send(UiMessage::Log(format!("CPU limit: {} logical CPUs", n))),
+        None => tx.send(UiMessage::Log("CPU limit: unlimited".to_string())),
+    };
 
     if total_us > 0 {
         let _ = tx.send(UiMessage::FileProgress {
@@ -492,12 +481,43 @@ pub fn compress_mp4(
         });
     }
 
-    let mut child = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| crate::error::FlowError::Other(format!("ffmpeg spawn failed: {}", e)))?;
+    let mut child = if let Some(limit) = cpu_limit {
+        // Validate that taskset is available before launching. If the user
+        // explicitly requested a CPU limit and taskset is missing, fail loudly
+        // rather than silently running unrestricted.
+        if Command::new("taskset")
+            .arg("--help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return Err(crate::error::FlowError::Other(
+                "CPU limit requested, but taskset is not available".to_string(),
+            ));
+        }
+
+        Command::new("taskset")
+            .arg("-c")
+            .arg(format!("0-{}", limit - 1))
+            .arg(&cmd[0])
+            .args(&cmd[1..])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                crate::error::FlowError::Other(format!("ffmpeg spawn failed: {}", e))
+            })?
+    } else {
+        Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                crate::error::FlowError::Other(format!("ffmpeg spawn failed: {}", e))
+            })?
+    };
 
     let stdout = child
         .stdout
