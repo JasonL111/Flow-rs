@@ -1,5 +1,7 @@
 # Flow
 
+[English](README.md) | [简体中文](README_zh.md)
+
 A Linux desktop tool for sorting, filtering, and compressing video files into AV1 — with BLAKE3 deduplication indexing.
 
 Built with [egui](https://github.com/emilk/egui) and [eframe](https://github.com/emilk/egui).
