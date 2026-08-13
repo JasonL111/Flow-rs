@@ -178,7 +178,6 @@ pub fn filter_low_quality_videos(
     Ok(quarantined)
 }
 
-
 #[allow(clippy::too_many_arguments)]
 pub fn compress_all_mp4(
     source_dir: &Path,
@@ -224,10 +223,7 @@ pub fn compress_all_mp4(
             continue;
         }
 
-        let stem = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
 
         // Skip temporary encoding files
         if stem.contains("_temp_") {
@@ -269,9 +265,7 @@ pub fn compress_all_mp4(
         // Copy directly to destination.
         // --------------------------------------------------------
         if is_compressed_output(file_path) {
-            let src_parent = file_path
-                .parent()
-                .unwrap_or(Path::new("."));
+            let src_parent = file_path.parent().unwrap_or(Path::new("."));
 
             // Source and destination are already the same directory.
             if output_dir == src_parent {
@@ -280,18 +274,10 @@ pub fn compress_all_mp4(
                     file_path.display()
                 )));
             } else {
-                fs::create_dir_all(output_dir).map_err(|e| {
-                    crate::error::FlowError::Other(format!(
-                        "mkdir failed: {}",
-                        e
-                    ))
-                })?;
+                fs::create_dir_all(output_dir)
+                    .map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
 
-                let dst = output_dir.join(
-                    file_path
-                        .file_name()
-                        .unwrap_or_default()
-                );
+                let dst = output_dir.join(file_path.file_name().unwrap_or_default());
 
                 // Never overwrite an existing tagged file.
                 if dst.exists() {
@@ -375,8 +361,7 @@ pub fn compress_all_mp4(
         // --------------------------------------------------------
         let codec = ffprobe_video_codec(file_path);
 
-        let (should_run, reason) =
-            should_compress_codec(codec.as_deref(), codec_mode);
+        let (should_run, reason) = should_compress_codec(codec.as_deref(), codec_mode);
 
         // --------------------------------------------------------
         // Codec does not require compression
@@ -385,16 +370,13 @@ pub fn compress_all_mp4(
             // Already AV1, but filename does not yet contain _av1.
             if reason == "already av1" {
                 if keep_original {
-                    let dst =
-                        compressed_companion_path(file_path, output_dir);
+                    let dst = compressed_companion_path(file_path, output_dir);
 
                     if dst.exists() {
                         let _ = tx.send(UiMessage::Log(format!(
                             "skipped: {} (companion exists: {})",
                             file_path.display(),
-                            dst.file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
+                            dst.file_name().unwrap_or_default().to_string_lossy()
                         )));
                     } else if dry_run {
                         let _ = tx.send(UiMessage::Log(format!(
@@ -403,10 +385,7 @@ pub fn compress_all_mp4(
                             dst.display()
                         )));
                     } else {
-                        fs::create_dir_all(
-                            dst.parent().unwrap_or(output_dir)
-                        )
-                        .ok();
+                        fs::create_dir_all(dst.parent().unwrap_or(output_dir)).ok();
 
                         if let Err(e) = fs::copy(file_path, &dst) {
                             let _ = tx.send(UiMessage::Log(format!(
@@ -423,11 +402,8 @@ pub fn compress_all_mp4(
                             )));
                         }
                     }
-                } else if output_dir
-                    != file_path.parent().unwrap_or(Path::new("."))
-                {
-                    let dst =
-                        compressed_companion_path(file_path, output_dir);
+                } else if output_dir != file_path.parent().unwrap_or(Path::new(".")) {
+                    let dst = compressed_companion_path(file_path, output_dir);
 
                     if dry_run {
                         let _ = tx.send(UiMessage::Log(format!(
@@ -436,24 +412,15 @@ pub fn compress_all_mp4(
                             dst.display()
                         )));
                     } else {
-                        fs::create_dir_all(
-                            dst.parent().unwrap_or(output_dir)
-                        )
-                        .ok();
+                        fs::create_dir_all(dst.parent().unwrap_or(output_dir)).ok();
 
                         let new_path = if dst.exists() {
-                            unique_destination(
-                                output_dir,
-                                file_path,
-                                false,
-                            )
+                            unique_destination(output_dir, file_path, false)
                         } else {
                             dst
                         };
 
-                        if let Err(e) =
-                            utils::rename_no_overwrite(file_path, &new_path)
-                        {
+                        if let Err(e) = utils::rename_no_overwrite(file_path, &new_path) {
                             let _ = tx.send(UiMessage::Log(format!(
                                 "failed to move (already av1): {} -> {} ({})",
                                 file_path.display(),
@@ -531,17 +498,13 @@ pub fn compress_all_mp4(
         // already exists.
         // --------------------------------------------------------
         if keep_original {
-            let companion =
-                compressed_companion_path(file_path, output_dir);
+            let companion = compressed_companion_path(file_path, output_dir);
 
             if companion.exists() {
                 let _ = tx.send(UiMessage::Log(format!(
                     "skipped: {} (companion exists: {})",
                     file_path.display(),
-                    companion
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
+                    companion.file_name().unwrap_or_default().to_string_lossy()
                 )));
 
                 let _ = tx.send(UiMessage::Progress {
@@ -557,16 +520,13 @@ pub fn compress_all_mp4(
                 continue;
             }
 
-            let oth =
-                oth_companion_path(file_path, output_dir);
+            let oth = oth_companion_path(file_path, output_dir);
 
             if oth.exists() {
                 let _ = tx.send(UiMessage::Log(format!(
                     "skipped: {} (companion exists: {})",
                     file_path.display(),
-                    oth.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
+                    oth.file_name().unwrap_or_default().to_string_lossy()
                 )));
 
                 let _ = tx.send(UiMessage::Progress {
@@ -673,7 +633,14 @@ pub fn full_pipeline(
         keep_original
     )));
     let compressed_total = compress_all_mp4(
-        src_dir, out_dir, encoder, dry_run, keep_original, codec_mode, tx, cancel,
+        src_dir,
+        out_dir,
+        encoder,
+        dry_run,
+        keep_original,
+        codec_mode,
+        tx,
+        cancel,
     )?;
     let _ = tx.send(UiMessage::Log(format!(
         "=== compressed {} files ===",

@@ -5,11 +5,10 @@ use std::sync::Arc;
 
 use fs2::FileExt;
 
-use crate::messages::{
-    ActionRequest, AppAction, CodecMode, EncoderType, ProgressState, UiMessage,
-};
+use crate::messages::{ActionRequest, AppAction, CodecMode, EncoderType, ProgressState, UiMessage};
 use crate::pipeline;
 use crate::utils;
+use crate::utils::DEFAULT_SIZE_KEEP_RATIO;
 
 #[derive(Clone, Copy, PartialEq)]
 enum LogLevel {
@@ -32,6 +31,8 @@ pub struct FlowApp {
     svt_crf: u32,
     svt_threads: String,
     svt_lp: String,
+    mp4_faststart: bool,
+    size_keep_ratio: f64,
     compress_source: String,
     compress_output: String,
     index_scan_root: String,
@@ -89,6 +90,8 @@ impl Default for FlowApp {
             svt_crf: 30,
             svt_threads: String::new(),
             svt_lp: String::new(),
+            mp4_faststart: false,
+            size_keep_ratio: DEFAULT_SIZE_KEEP_RATIO,
             compress_source: String::new(),
             compress_output: String::new(),
             index_scan_root: String::new(),
@@ -266,18 +269,27 @@ impl FlowApp {
 
         let root = utils::resolve_path(&self.root);
         if !root.exists() {
-            self.log(format!("root does not exist: {}", self.root), LogLevel::Error);
+            self.log(
+                format!("root does not exist: {}", self.root),
+                LogLevel::Error,
+            );
             return;
         }
         if !root.is_dir() {
-            self.log(format!("root is not a directory: {}", self.root), LogLevel::Error);
+            self.log(
+                format!("root is not a directory: {}", self.root),
+                LogLevel::Error,
+            );
             return;
         }
 
         // M3: Forbidden directories check
         if utils::is_forbidden_path(&root) {
             self.log(
-                format!("refusing to operate on system directory: {}", root.display()),
+                format!(
+                    "refusing to operate on system directory: {}",
+                    root.display()
+                ),
                 LogLevel::Error,
             );
             return;
@@ -323,7 +335,8 @@ impl FlowApp {
         let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiMessage>();
 
         self.ui_rx = Some(ui_rx);
-        self.cancel_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.cancel_flag
+            .store(false, std::sync::atomic::Ordering::Relaxed);
 
         let cancel = self.cancel_flag.clone();
         let action = self.selected_action;
@@ -352,6 +365,8 @@ impl FlowApp {
                 _ => None,
             }
         };
+        let mp4_faststart = self.mp4_faststart;
+        let size_keep_ratio = self.size_keep_ratio;
         let compress_source = self.compress_source.clone();
         let compress_output = self.compress_output.clone();
         let index_scan_root = self.index_scan_root.clone();
@@ -384,8 +399,10 @@ impl FlowApp {
                 encoder,
                 svt_preset,
                 svt_crf,
-svt_threads,
+                svt_threads,
                 svt_lp,
+                mp4_faststart,
+                size_keep_ratio,
                 index_scan_root: if index_scan_root.is_empty() {
                     None
                 } else {
@@ -436,8 +453,15 @@ svt_threads,
                 }
                 AppAction::Index => {
                     let _ = tx.send(UiMessage::Log("--- index ---".into()));
-                    crate::index::sync_blake3_index(&req.root, req.dry_run, req.index_path, req.index_scan_root, &tx, &cancel)
-                        .map(|n| format!("indexed {} entries", n))
+                    crate::index::sync_blake3_index(
+                        &req.root,
+                        req.dry_run,
+                        req.index_path,
+                        req.index_scan_root,
+                        &tx,
+                        &cancel,
+                    )
+                    .map(|n| format!("indexed {} entries", n))
                 }
                 AppAction::FullPipeline => {
                     let _ = tx.send(UiMessage::Log("--- full pipeline ---".into()));
@@ -486,23 +510,35 @@ svt_threads,
                 ui.separator();
                 ui.label(format!("root: {}", self.root));
                 ui.separator();
-                ui.label(format!("encoder: {}", match self.encoder {
-                    EncoderType::Vaapi => format!(
-                    "VAAPI({},{:.1}M/{:.1}M)",
-                    self.device, self.vaapi_target_bitrate, self.vaapi_max_bitrate
-                ),
-                    EncoderType::SvtAv1 => {
-                        let mut s = format!("SVT-AV1(preset={},crf={}", self.svt_preset, self.svt_crf);
-                        if let Some(n) = self.svt_threads.trim().parse::<u32>().ok().filter(|&n| n > 0) {
-                            s = format!("{},pin={}", s, n);
+                ui.label(format!(
+                    "encoder: {}",
+                    match self.encoder {
+                        EncoderType::Vaapi => format!(
+                            "VAAPI({},{:.1}M/{:.1}M)",
+                            self.device, self.vaapi_target_bitrate, self.vaapi_max_bitrate
+                        ),
+                        EncoderType::SvtAv1 => {
+                            let mut s =
+                                format!("SVT-AV1(preset={},crf={}", self.svt_preset, self.svt_crf);
+                            if let Some(n) = self
+                                .svt_threads
+                                .trim()
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|&n| n > 0)
+                            {
+                                s = format!("{},pin={}", s, n);
+                            }
+                            if let Some(n) =
+                                self.svt_lp.trim().parse::<u32>().ok().filter(|&n| n > 0)
+                            {
+                                s = format!("{},lp={}", s, n);
+                            }
+                            s.push(')');
+                            s
                         }
-                        if let Some(n) = self.svt_lp.trim().parse::<u32>().ok().filter(|&n| n > 0) {
-                            s = format!("{},lp={}", s, n);
-                        }
-                        s.push(')');
-                        s
                     }
-                }));
+                ));
                 ui.separator();
                 let mode = if self.dry_run { "Dry Run" } else { "Live" };
                 ui.label(format!("mode: {}", mode));
@@ -550,17 +586,11 @@ svt_threads,
         });
         ui.horizontal(|ui| {
             ui.label("Threads:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.svt_threads)
-                    .desired_width(80.0),
-            );
+            ui.add(egui::TextEdit::singleline(&mut self.svt_threads).desired_width(80.0));
         });
         ui.horizontal(|ui| {
             ui.label("LP:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.svt_lp)
-                    .desired_width(80.0),
-            );
+            ui.add(egui::TextEdit::singleline(&mut self.svt_lp).desired_width(80.0));
         });
         if let Ok(n) = self.svt_threads.trim().parse::<i32>() {
             if n <= 0 {
@@ -583,11 +613,7 @@ svt_threads,
         egui::ComboBox::from_id_salt(salt)
             .selected_text(mode_str)
             .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut self.codec_mode,
-                    CodecMode::NonAv1,
-                    "non_av1 (all MP4)",
-                );
+                ui.selectable_value(&mut self.codec_mode, CodecMode::NonAv1, "non_av1 (all MP4)");
                 ui.selectable_value(
                     &mut self.codec_mode,
                     CodecMode::HevcOnly,
@@ -605,16 +631,8 @@ svt_threads,
         egui::ComboBox::from_id_salt(salt)
             .selected_text(enc_str)
             .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut self.encoder,
-                    EncoderType::Vaapi,
-                    "VAAPI (HW)",
-                );
-                ui.selectable_value(
-                    &mut self.encoder,
-                    EncoderType::SvtAv1,
-                    "SVT-AV1 (SW)",
-                );
+                ui.selectable_value(&mut self.encoder, EncoderType::Vaapi, "VAAPI (HW)");
+                ui.selectable_value(&mut self.encoder, EncoderType::SvtAv1, "SVT-AV1 (SW)");
             });
     }
 
@@ -658,6 +676,15 @@ svt_threads,
                             }
 
                             ui.checkbox(&mut self.keep_original, "Keep Originals");
+                            ui.checkbox(&mut self.mp4_faststart, "Fast Start MP4");
+                            ui.horizontal(|ui| {
+                                ui.label("Size keep ratio:");
+                                ui.add(
+                                    egui::Slider::new(&mut self.size_keep_ratio, 0.0..=0.99)
+                                        .fixed_decimals(2)
+                                        .text("smaller = stricter"),
+                                );
+                            });
                         });
 
                         ui.separator();
@@ -698,7 +725,8 @@ svt_threads,
                         ui.add_enabled_ui(!self.running, |ui| {
                             if ui
                                 .selectable_label(
-                                    self.selected_action == AppAction::FullPipeline && !self.running,
+                                    self.selected_action == AppAction::FullPipeline
+                                        && !self.running,
                                     "▶ Full Pipeline",
                                 )
                                 .clicked()
@@ -764,8 +792,7 @@ svt_threads,
                     // Per-file encode progress reported by ffmpeg
                     // (-progress pipe:1), as a fraction of the duration.
                     let fpct = if self.progress.file_total_us > 0 {
-                        (self.progress.file_ts_us as f32
-                            / self.progress.file_total_us as f32)
+                        (self.progress.file_ts_us as f32 / self.progress.file_total_us as f32)
                             .min(1.0)
                     } else {
                         0.0
@@ -877,69 +904,81 @@ svt_threads,
                 egui::ScrollArea::vertical()
                     .max_height(ui.ctx().content_rect().height() * 0.8)
                     .show(ui, |ui| {
-                ui.label("Source directory:");
-                ui.text_edit_singleline(&mut self.compress_source);
+                        ui.label("Source directory:");
+                        ui.text_edit_singleline(&mut self.compress_source);
 
-                ui.label("Output directory:");
-                ui.text_edit_singleline(&mut self.compress_output);
+                        ui.label("Output directory:");
+                        ui.text_edit_singleline(&mut self.compress_output);
 
-                ui.label("Codec mode:");
-                self.render_codec_mode_picker(ui, "dialog_codec_mode");
+                        ui.label("Codec mode:");
+                        self.render_codec_mode_picker(ui, "dialog_codec_mode");
 
-                ui.label("Encoder:");
-                self.render_encoder_picker(ui, "dialog_encoder_type");
+                        ui.label("Encoder:");
+                        self.render_encoder_picker(ui, "dialog_encoder_type");
 
-                if self.encoder == EncoderType::Vaapi {
-                    self.render_vaapi_settings(ui);
-                }
-
-                if self.encoder == EncoderType::SvtAv1 {
-                    self.render_svt_settings(ui);
-                }
-
-                ui.checkbox(&mut self.keep_original, "Keep original files");
-
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        self.show_compress_dialog = false;
-                        self.pipeline_pending = false;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Start").color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(59, 130, 246)),
-                        )
-                        .clicked()
-                    {
-                        self.show_compress_dialog = false;
-                        if self.pipeline_pending {
-                            self.pipeline_pending = false;
-                            let out_dir = if self.compress_output.is_empty() {
-                                format!(
-                                    "{}/{}_C",
-                                    self.root.trim_end_matches('/'),
-                                    crate::utils::sorted_dirs::MP4
-                                )
-                            } else {
-                                self.compress_output.clone()
-                            };
-                            let dir_name = std::path::Path::new(&out_dir)
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_string();
-                            self.index_scan_root = out_dir.clone();
-                            self.index_path =
-                                format!("{}/{}.b3", out_dir.trim_end_matches('/'), dir_name);
-                            self.show_index_dialog = true;
-                        } else {
-                            self.start_action();
+                        if self.encoder == EncoderType::Vaapi {
+                            self.render_vaapi_settings(ui);
                         }
-                    }
-                });
-            });
+
+                        if self.encoder == EncoderType::SvtAv1 {
+                            self.render_svt_settings(ui);
+                        }
+
+                        ui.checkbox(&mut self.keep_original, "Keep original files");
+                        ui.checkbox(&mut self.mp4_faststart, "Fast Start MP4");
+                        ui.horizontal(|ui| {
+                            ui.label("Size keep ratio:");
+                            ui.add(
+                                egui::Slider::new(&mut self.size_keep_ratio, 0.0..=0.99)
+                                    .fixed_decimals(2)
+                                    .text("smaller = stricter"),
+                            );
+                        });
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Cancel").clicked() {
+                                self.show_compress_dialog = false;
+                                self.pipeline_pending = false;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Start").color(egui::Color32::WHITE),
+                                    )
+                                    .fill(egui::Color32::from_rgb(59, 130, 246)),
+                                )
+                                .clicked()
+                            {
+                                self.show_compress_dialog = false;
+                                if self.pipeline_pending {
+                                    self.pipeline_pending = false;
+                                    let out_dir = if self.compress_output.is_empty() {
+                                        format!(
+                                            "{}/{}_C",
+                                            self.root.trim_end_matches('/'),
+                                            crate::utils::sorted_dirs::MP4
+                                        )
+                                    } else {
+                                        self.compress_output.clone()
+                                    };
+                                    let dir_name = std::path::Path::new(&out_dir)
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .to_string();
+                                    self.index_scan_root = out_dir.clone();
+                                    self.index_path = format!(
+                                        "{}/{}.b3",
+                                        out_dir.trim_end_matches('/'),
+                                        dir_name
+                                    );
+                                    self.show_index_dialog = true;
+                                } else {
+                                    self.start_action();
+                                }
+                            }
+                        });
+                    });
             });
     }
 
@@ -955,30 +994,30 @@ svt_threads,
                 egui::ScrollArea::vertical()
                     .max_height(ui.ctx().content_rect().height() * 0.8)
                     .show(ui, |ui| {
-                ui.label("Scan directory (leave empty for root):");
-                ui.text_edit_singleline(&mut self.index_scan_root);
+                        ui.label("Scan directory (leave empty for root):");
+                        ui.text_edit_singleline(&mut self.index_scan_root);
 
-                ui.label("Index file path (auto-created if missing):");
-                ui.text_edit_singleline(&mut self.index_path);
+                        ui.label("Index file path (auto-created if missing):");
+                        ui.text_edit_singleline(&mut self.index_path);
 
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        self.show_index_dialog = false;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Start").color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(59, 130, 246)),
-                        )
-                        .clicked()
-                    {
-                        self.show_index_dialog = false;
-                        self.start_action();
-                    }
-                });
-            });
+                        ui.horizontal(|ui| {
+                            if ui.button("Cancel").clicked() {
+                                self.show_index_dialog = false;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Start").color(egui::Color32::WHITE),
+                                    )
+                                    .fill(egui::Color32::from_rgb(59, 130, 246)),
+                                )
+                                .clicked()
+                            {
+                                self.show_index_dialog = false;
+                                self.start_action();
+                            }
+                        });
+                    });
             });
     }
 }

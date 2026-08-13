@@ -79,6 +79,18 @@ pub fn ffprobe_video_codec(file_path: &Path) -> Option<String> {
     }
 }
 
+/// Verify that a file is a parseable media container by running
+/// `ffprobe -v error` against it. Returns true iff ffprobe exits 0.
+pub fn ffprobe_container_ok(file_path: &Path) -> bool {
+    let safe_path = utils::sanitize_cli_path(file_path);
+    Command::new(utils::ffprobe_bin())
+        .args(["-v", "error"])
+        .arg(safe_path)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 impl VideoInfo {
     pub fn is_10bit(&self) -> bool {
         let pix = self.pix_fmt.as_deref().unwrap_or("").to_lowercase();
@@ -92,7 +104,14 @@ impl VideoInfo {
 pub fn ffprobe_video_info(file_path: &Path) -> VideoInfo {
     let safe_path = utils::sanitize_cli_path(file_path);
     let output = match Command::new(utils::ffprobe_bin())
-        .args(["-v", "error", "-show_format", "-show_streams", "-of", "json"])
+        .args([
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "json",
+        ])
         .arg(safe_path)
         .output()
     {
@@ -124,10 +143,7 @@ pub fn ffprobe_video_info(file_path: &Path) -> VideoInfo {
             .any(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("data"));
 
         for stream in streams {
-            if stream
-                .get("codec_type")
-                .and_then(|v| v.as_str())
-                == Some("video")
+            if stream.get("codec_type").and_then(|v| v.as_str()) == Some("video")
                 && info.video_codec.is_none()
             {
                 info.video_codec = stream
@@ -140,12 +156,10 @@ pub fn ffprobe_video_info(file_path: &Path) -> VideoInfo {
                     .get("pix_fmt")
                     .and_then(|v| v.as_str())
                     .map(String::from);
-                info.color_primaries = sanitize_color(
-                    stream.get("color_primaries").and_then(|v| v.as_str()),
-                );
-                info.color_transfer = sanitize_color(
-                    stream.get("color_transfer").and_then(|v| v.as_str()),
-                );
+                info.color_primaries =
+                    sanitize_color(stream.get("color_primaries").and_then(|v| v.as_str()));
+                info.color_transfer =
+                    sanitize_color(stream.get("color_transfer").and_then(|v| v.as_str()));
                 info.color_space =
                     sanitize_color(stream.get("color_space").and_then(|v| v.as_str()));
                 info.color_range =

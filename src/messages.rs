@@ -46,6 +46,8 @@ pub struct ActionRequest {
     pub svt_crf: u32,
     pub svt_threads: Option<u32>,
     pub svt_lp: Option<u32>,
+    pub mp4_faststart: bool,
+    pub size_keep_ratio: f64,
     pub index_scan_root: Option<PathBuf>,
     pub index_path: Option<PathBuf>,
 }
@@ -81,4 +83,3 @@ pub struct ProgressState {
     pub file_ts_us: u64,
     pub file_total_us: u64,
 }
-

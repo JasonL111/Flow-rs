@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const VIDEO_EXTS: &[&str] = &[".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".lrf", ".ts", ".mts"];
+pub const VIDEO_EXTS: &[&str] = &[
+    ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".lrf", ".ts", ".mts",
+];
 
 pub mod sorted_dirs {
     pub const MP4: &str = "MP4";
@@ -12,9 +14,10 @@ pub mod sorted_dirs {
 }
 
 pub const INDEX_NAME: &str = ".b3";
-pub const SIZE_KEEP_RATIO: f64 = 0.90;
+pub const DEFAULT_SIZE_KEEP_RATIO: f64 = 0.90;
 pub const COMPRESSED_TAG: &str = "_av1";
 pub const NOT_COMPRESSED_TAG: &str = "_oth";
+pub const QTF_FAIL_TAG: &str = "_qtfail";
 
 pub fn sanitize_cli_path(path: &Path) -> PathBuf {
     let s = path.as_os_str().to_string_lossy();
@@ -71,6 +74,7 @@ pub fn is_forbidden_path(path: &Path) -> bool {
 pub const FFMPEG_BIN: &str = "/usr/bin/ffmpeg";
 pub const FFPROBE_BIN: &str = "/usr/bin/ffprobe";
 pub const B3SUM_BIN: &str = "/usr/bin/b3sum";
+pub const QT_FASTSTART_BIN: &str = "/usr/bin/qt-faststart";
 
 use std::sync::OnceLock;
 
@@ -87,6 +91,7 @@ fn resolve_bin(preferred: &str, local: &str, cmd: &str) -> String {
 static FFMPEG_PATH: OnceLock<String> = OnceLock::new();
 static FFPROBE_PATH: OnceLock<String> = OnceLock::new();
 static B3SUM_PATH: OnceLock<String> = OnceLock::new();
+static QT_FASTSTART_PATH: OnceLock<String> = OnceLock::new();
 
 pub fn ffmpeg_bin() -> &'static str {
     FFMPEG_PATH.get_or_init(|| resolve_bin(FFMPEG_BIN, "/usr/local/bin/ffmpeg", "ffmpeg"))
@@ -100,12 +105,28 @@ pub fn b3sum_bin() -> &'static str {
     B3SUM_PATH.get_or_init(|| resolve_bin(B3SUM_BIN, "/usr/local/bin/b3sum", "b3sum"))
 }
 
+pub fn qt_faststart_bin() -> &'static str {
+    QT_FASTSTART_PATH.get_or_init(|| {
+        resolve_bin(
+            QT_FASTSTART_BIN,
+            "/usr/local/bin/qt-faststart",
+            "qt-faststart",
+        )
+    })
+}
+
 pub const FORBIDDEN_ROOTS: &[&str] = &[
-    "/proc", "/sys", "/dev", "/etc", "/boot", "/usr", "/bin", "/sbin",
-    "/lib", "/lib64", "/run", "/var", "/tmp", "/snap",
+    "/proc", "/sys", "/dev", "/etc", "/boot", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/run",
+    "/var", "/tmp", "/snap",
 ];
 
-const SKIP_FILES: &[&str] = &[INDEX_NAME, "album_tui.py", "webui.py", "index.html", ".flow.lock"];
+const SKIP_FILES: &[&str] = &[
+    INDEX_NAME,
+    "album_tui.py",
+    "webui.py",
+    "index.html",
+    ".flow.lock",
+];
 
 pub fn compressed_companion_path(source: &Path, output_dir: &Path) -> PathBuf {
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
@@ -119,15 +140,20 @@ pub fn oth_companion_path(source: &Path, output_dir: &Path) -> PathBuf {
     output_dir.join(format!("{}{}.{}", stem, NOT_COMPRESSED_TAG, ext))
 }
 
+pub fn qtfail_companion_path(source: &Path, output_dir: &Path) -> PathBuf {
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = source.extension().unwrap_or_default().to_string_lossy();
+    output_dir.join(format!("{}{}.{}", stem, QTF_FAIL_TAG, ext))
+}
+
 pub fn is_compressed_output(file_path: &Path) -> bool {
     // Match the tag only as a stem suffix (companion files are named
-    // "{stem}_av1.{ext}"), so files that merely contain the substring in
+    // "{stem}_av1.mp4"), so files that merely contain the substring in
     // the middle (e.g. "my_av1_party.mp4") are not mistaken for output.
-    let stem = file_path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy();
-    stem.ends_with(COMPRESSED_TAG) || stem.ends_with(NOT_COMPRESSED_TAG)
+    let stem = file_path.file_stem().unwrap_or_default().to_string_lossy();
+    stem.ends_with(COMPRESSED_TAG)
+        || stem.ends_with(NOT_COMPRESSED_TAG)
+        || stem.ends_with(QTF_FAIL_TAG)
 }
 
 pub fn resolve_path(path_str: &str) -> PathBuf {
@@ -172,7 +198,14 @@ pub fn iter_files(
     for s in SKIP_FILES {
         skip_set.insert(s.to_string());
     }
-    walk_dir(root, root, include_managed, skip_dirs, &skip_set, &mut files);
+    walk_dir(
+        root,
+        root,
+        include_managed,
+        skip_dirs,
+        &skip_set,
+        &mut files,
+    );
     files
 }
 
@@ -195,7 +228,11 @@ fn walk_dir(
             continue;
         }
 
-        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
 
         if path.is_dir() {
             if skip_dirs.contains(name.as_str()) {
@@ -276,10 +313,7 @@ pub fn verify_same_file(file_path: &Path, original_dev: u64, original_ino: u64) 
 pub fn rename_no_overwrite(src: &Path, dst: &Path) -> Result<(), crate::error::FlowError> {
     fs::hard_link(src, dst).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
-            crate::error::FlowError::Other(format!(
-                "destination already exists: {}",
-                dst.display()
-            ))
+            crate::error::FlowError::Other(format!("destination already exists: {}", dst.display()))
         } else {
             crate::error::FlowError::Other(format!("rename failed: {}", e))
         }
@@ -289,8 +323,13 @@ pub fn rename_no_overwrite(src: &Path, dst: &Path) -> Result<(), crate::error::F
     Ok(())
 }
 
-pub fn move_file(src: &Path, dst_dir: &Path, b3sum_available: bool) -> Result<PathBuf, crate::error::FlowError> {
-    fs::create_dir_all(dst_dir).map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
+pub fn move_file(
+    src: &Path,
+    dst_dir: &Path,
+    b3sum_available: bool,
+) -> Result<PathBuf, crate::error::FlowError> {
+    fs::create_dir_all(dst_dir)
+        .map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
 
     let exact = dst_dir.join(src.file_name().unwrap_or_default());
     if !exact.exists() {
@@ -300,7 +339,8 @@ pub fn move_file(src: &Path, dst_dir: &Path, b3sum_available: bool) -> Result<Pa
 
     if b3sum_available {
         if let Some(dup) = find_duplicate(dst_dir, src) {
-            fs::remove_file(src).map_err(|e| crate::error::FlowError::Other(format!("remove failed: {}", e)))?;
+            fs::remove_file(src)
+                .map_err(|e| crate::error::FlowError::Other(format!("remove failed: {}", e)))?;
             return Ok(dup);
         }
     }
@@ -371,8 +411,14 @@ mod tests {
 
     #[test]
     fn normalize_path_collapses_dot_segments() {
-        assert_eq!(normalize_path(Path::new("/a/b/../c")), PathBuf::from("/a/c"));
-        assert_eq!(normalize_path(Path::new("/usr/../proc")), PathBuf::from("/proc"));
+        assert_eq!(
+            normalize_path(Path::new("/a/b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(
+            normalize_path(Path::new("/usr/../proc")),
+            PathBuf::from("/proc")
+        );
         assert_eq!(normalize_path(Path::new("./x/./y")), PathBuf::from("x/y"));
         assert_eq!(normalize_path(Path::new("")), PathBuf::from("."));
     }
@@ -400,6 +446,7 @@ mod tests {
     fn compressed_output_matches_suffix_only() {
         assert!(is_compressed_output(Path::new("/x/video_av1.mp4")));
         assert!(is_compressed_output(Path::new("/x/video_oth.mkv")));
+        assert!(is_compressed_output(Path::new("/x/video_qtfail.mp4")));
         assert!(!is_compressed_output(Path::new("/x/my_av1_party.mp4")));
         assert!(!is_compressed_output(Path::new("/x/av1_notes.mp4")));
         assert!(!is_compressed_output(Path::new("/x/video.mp4")));
@@ -410,7 +457,10 @@ mod tests {
         let root = Path::new("/data/root");
         assert!(is_managed_path(Path::new("/data/root/MP4/a.mp4"), root));
         assert!(is_managed_path(Path::new("/data/root/PREVIEW/a.lrf"), root));
-        assert!(is_managed_path(Path::new("/data/root/LOW_QUALITY/a.mp4"), root));
+        assert!(is_managed_path(
+            Path::new("/data/root/LOW_QUALITY/a.mp4"),
+            root
+        ));
         assert!(!is_managed_path(Path::new("/data/root/random/a.mp4"), root));
         assert!(!is_managed_path(Path::new("/elsewhere/MP4/a.mp4"), root));
     }
@@ -496,6 +546,9 @@ mod tests {
             sanitize_cli_path(Path::new("-v.mp4")),
             PathBuf::from("./-v.mp4")
         );
-        assert_eq!(sanitize_cli_path(Path::new("v.mp4")), PathBuf::from("v.mp4"));
+        assert_eq!(
+            sanitize_cli_path(Path::new("v.mp4")),
+            PathBuf::from("v.mp4")
+        );
     }
 }

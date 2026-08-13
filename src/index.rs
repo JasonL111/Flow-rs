@@ -31,7 +31,10 @@ pub fn hash_file(file_path: &Path) -> Result<String, crate::error::FlowError> {
 
     let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if hash.len() != 64 {
-        return Err(crate::error::FlowError::Other(format!("unexpected hash length: {}", hash.len())));
+        return Err(crate::error::FlowError::Other(format!(
+            "unexpected hash length: {}",
+            hash.len()
+        )));
     }
     Ok(hash)
 }
@@ -59,7 +62,10 @@ fn load_index(index_path: &Path) -> HashMap<String, String> {
     entries
 }
 
-fn write_index(index_path: &Path, entries: &HashMap<String, String>) -> Result<(), crate::error::FlowError> {
+fn write_index(
+    index_path: &Path,
+    entries: &HashMap<String, String>,
+) -> Result<(), crate::error::FlowError> {
     let mut sorted: Vec<_> = entries.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
 
@@ -111,7 +117,8 @@ pub fn sync_blake3_index(
 
     if !dry_run && !index_path.exists() {
         if let Some(parent) = index_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
         }
         // Use create_new to avoid TOCTOU race with concurrent instances
         OpenOptions::new()
@@ -124,8 +131,7 @@ pub fn sync_blake3_index(
     let existing = load_index(&index_path);
     let mut current: HashMap<String, String> = HashMap::new();
 
-    let mut skip_names: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut skip_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(name) = index_path.file_name() {
         skip_names.insert(name.to_string_lossy().to_string());
     }
@@ -178,10 +184,7 @@ pub fn sync_blake3_index(
         let digest = hash_file(file_path)?;
         current.insert(rel.clone(), digest);
         indexed += 1;
-        let _ = tx.send(UiMessage::Log(format!(
-            "  indexed ({}): {}",
-            indexed, rel
-        )));
+        let _ = tx.send(UiMessage::Log(format!("  indexed ({}): {}", indexed, rel)));
     }
 
     if !dry_run {
