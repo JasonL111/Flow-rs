@@ -91,6 +91,55 @@ pub fn ffprobe_container_ok(file_path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Read the source bitrate in bits/s: video stream bit_rate first,
+/// falling back to the container format bit_rate when the stream does
+/// not report one.
+pub fn ffprobe_bit_rate(file_path: &Path) -> Option<u64> {
+    fn parse_bit_rate(output: std::process::Output) -> Option<u64> {
+        if !output.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if s.is_empty() || s == "N/A" {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    }
+
+    let safe_path = utils::sanitize_cli_path(file_path);
+    let stream_out = Command::new(utils::ffprobe_bin())
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=bit_rate",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(&safe_path)
+        .output()
+        .ok()?;
+    if let Some(b) = parse_bit_rate(stream_out) {
+        return Some(b);
+    }
+
+    let fmt_out = Command::new(utils::ffprobe_bin())
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=bit_rate",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(&safe_path)
+        .output()
+        .ok()?;
+    parse_bit_rate(fmt_out)
+}
+
 impl VideoInfo {
     pub fn is_10bit(&self) -> bool {
         let pix = self.pix_fmt.as_deref().unwrap_or("").to_lowercase();

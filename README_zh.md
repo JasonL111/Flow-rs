@@ -11,6 +11,7 @@
 - **分类（Sort）** — 按扩展名将文件整理到 `MP4/`、`PREVIEW/`、`OTHER/` 目录
 - **筛选（Filter）** — 将低质量视频（时长 ≤ 3 秒）隔离至 `LOW_QUALITY/`
 - **压缩（Compress）** — 通过 VAAPI（硬件）或 SVT-AV1（软件）将视频转码为 AV1，保留 10-bit 位深、静态颜色元数据（原色/传输/色彩空间/范围）与时间戳
+- **预览（Preview）** — 通过 VAAPI（硬件解码 + 编码）生成 1080p 小型 HEVC 预览：横屏 1920×1080 / 竖屏 1080×1920，VBR 目标码率 = 源码率 / 20、最大码率 = 源码率 / 6，音频直接复制，输出文件带 `_tiny` 后缀
 - **索引（Index）** — 为去重创建 BLAKE3 哈希索引
 - **完整流水线（Full Pipeline）** — 一键依次执行全部步骤
 
@@ -73,6 +74,7 @@ cargo build --release
 | **Sort** | 按扩展名将文件移动到 `MP4/`、`PREVIEW/`、`OTHER/` |
 | **Filter** | 将短视频（≤ 3 秒）移动到 `LOW_QUALITY/` |
 | **Compress** | 将符合条件的视频转码为 AV1；输出到源目录或单独的 `_C` 目录 |
+| **Preview** | 通过 VAAPI 生成 1080p 小型 HEVC 预览（`_tiny.mp4`），输出到单独的 `_tiny` 目录 |
 | **Index** | 扫描目录并生成 `.b3` BLAKE3 索引文件 |
 | **Full Pipeline** | Sort → Filter → Compress → Index |
 

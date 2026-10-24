@@ -11,6 +11,7 @@ Built with [egui](https://github.com/emilk/egui) and [eframe](https://github.com
 - **Sort** — Organize files by extension into `MP4/`, `PREVIEW/`, `OTHER/` directories
 - **Filter** — Quarantine low-quality videos (duration ≤ 3 s) into `LOW_QUALITY/`
 - **Compress** — Transcode video to AV1 via VAAPI (hardware) or SVT-AV1 (software), preserving 10-bit depth, static color metadata (primaries/transfer/colorspace/range) and timestamps
+- **Preview** — Generate tiny 1080p HEVC previews via VAAPI (hardware decode + encode): landscape 1920×1080 / portrait 1080×1920, VBR with target = source bitrate / 20 and max = source bitrate / 6, audio copied, output suffixed `_tiny`
 - **Index** — Create BLAKE3 hash indexes for deduplication
 - **Full Pipeline** — Run all steps sequentially with a single click
 
@@ -73,6 +74,7 @@ Launch the GUI and select a root directory. Choose an action from the sidebar:
 | **Sort** | Move files into `MP4/`, `PREVIEW/`, `OTHER/` by extension |
 | **Filter** | Move short videos (≤ 3 s) into `LOW_QUALITY/` |
 | **Compress** | Transcode eligible videos to AV1; output goes to source dir or a separate `_C` dir |
+| **Preview** | Generate tiny 1080p HEVC previews (`_tiny.mp4`) via VAAPI into a separate `_tiny` dir |
 | **Index** | Scan a directory and build a `.b3` BLAKE3 index file |
 | **Full Pipeline** | Sort → Filter → Compress → Index |
 

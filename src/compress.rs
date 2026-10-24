@@ -6,10 +6,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::messages::UiMessage;
-use crate::probe::{ffprobe_container_ok, ffprobe_duration, ffprobe_video_info, VideoInfo};
+use crate::probe::{ffprobe_container_ok, ffprobe_video_info, VideoInfo};
 use crate::utils::{
-    compressed_companion_path, oth_companion_path, qtfail_companion_path, sanitize_cli_path,
-    unique_destination, verify_same_file,
+    compressed_companion_path, ffmpeg_total_us, oth_companion_path, qtfail_companion_path,
+    restore_timestamps, sanitize_cli_path, unique_destination, verify_duration, verify_same_file,
 };
 
 pub enum EncoderConfig {
@@ -242,35 +242,6 @@ fn build_compress_cmd_svt_av1(
     cmd
 }
 
-fn verify_duration(src_duration: Option<f64>, dst: &Path) -> (bool, Option<f64>) {
-    let Some(src_dur) = src_duration else {
-        return (true, None);
-    };
-    if src_dur <= 0.0 {
-        return (true, None);
-    }
-
-    let Some(dst_dur) = ffprobe_duration(dst) else {
-        return (false, None);
-    };
-    if dst_dur <= 0.0 {
-        return (false, None);
-    }
-
-    let drift = (src_dur - dst_dur).abs();
-    let allowed = 2.0f64.max(src_dur * 0.02);
-    (drift <= allowed, Some(dst_dur))
-}
-
-fn ffmpeg_total_us(duration: Option<f64>) -> u64 {
-    if let Some(d) = duration {
-        if d > 0.0 {
-            return (d * 1_000_000.0) as u64;
-        }
-    }
-    0
-}
-
 /// Run `qt-faststart <src> <tmp>` and return (exit_ok, last stderr lines).
 ///
 /// qt-faststart is a one-shot remux tool (no progress pipe), so we simply
@@ -298,18 +269,6 @@ fn run_qt_faststart(src: &Path, tmp: &Path) -> (bool, Vec<String>) {
         }
         Err(_) => (false, Vec::new()),
     }
-}
-
-fn restore_timestamps(path: &Path, atime_ns: i64, mtime_ns: i64) {
-    let atime = filetime::FileTime::from_unix_time(
-        atime_ns / 1_000_000_000,
-        (atime_ns % 1_000_000_000) as u32,
-    );
-    let mtime = filetime::FileTime::from_unix_time(
-        mtime_ns / 1_000_000_000,
-        (mtime_ns % 1_000_000_000) as u32,
-    );
-    filetime::set_file_times(path, atime, mtime).ok();
 }
 
 #[allow(clippy::too_many_arguments)]

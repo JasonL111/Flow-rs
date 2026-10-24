@@ -25,6 +25,7 @@ pub enum AppAction {
     Sort,
     Filter,
     Compress,
+    Preview,
     Index,
     FullPipeline,
 }
@@ -39,6 +40,8 @@ pub struct ActionRequest {
     pub dry_run: bool,
     pub compress_source: Option<PathBuf>,
     pub compress_output: Option<PathBuf>,
+    pub preview_source: Option<PathBuf>,
+    pub preview_output: Option<PathBuf>,
     pub keep_original: bool,
     pub codec_mode: CodecMode,
     pub encoder: EncoderType,

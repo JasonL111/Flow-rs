@@ -18,6 +18,7 @@ pub const DEFAULT_SIZE_KEEP_RATIO: f64 = 0.90;
 pub const COMPRESSED_TAG: &str = "_av1";
 pub const NOT_COMPRESSED_TAG: &str = "_oth";
 pub const QTF_FAIL_TAG: &str = "_qtfail";
+pub const TINY_TAG: &str = "_tiny";
 
 pub fn sanitize_cli_path(path: &Path) -> PathBuf {
     let s = path.as_os_str().to_string_lossy();
@@ -144,6 +145,53 @@ pub fn qtfail_companion_path(source: &Path, output_dir: &Path) -> PathBuf {
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
     let ext = source.extension().unwrap_or_default().to_string_lossy();
     output_dir.join(format!("{}{}.{}", stem, QTF_FAIL_TAG, ext))
+}
+
+pub fn tiny_companion_path(source: &Path, output_dir: &Path) -> PathBuf {
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = source.extension().unwrap_or_default().to_string_lossy();
+    output_dir.join(format!("{}{}.{}", stem, TINY_TAG, ext))
+}
+
+pub(crate) fn restore_timestamps(path: &Path, atime_ns: i64, mtime_ns: i64) {
+    let atime = filetime::FileTime::from_unix_time(
+        atime_ns / 1_000_000_000,
+        (atime_ns % 1_000_000_000) as u32,
+    );
+    let mtime = filetime::FileTime::from_unix_time(
+        mtime_ns / 1_000_000_000,
+        (mtime_ns % 1_000_000_000) as u32,
+    );
+    filetime::set_file_times(path, atime, mtime).ok();
+}
+
+pub(crate) fn verify_duration(src_duration: Option<f64>, dst: &Path) -> (bool, Option<f64>) {
+    let Some(src_dur) = src_duration else {
+        return (true, None);
+    };
+    if src_dur <= 0.0 {
+        return (true, None);
+    }
+
+    let Some(dst_dur) = crate::probe::ffprobe_duration(dst) else {
+        return (false, None);
+    };
+    if dst_dur <= 0.0 {
+        return (false, None);
+    }
+
+    let drift = (src_dur - dst_dur).abs();
+    let allowed = 2.0f64.max(src_dur * 0.02);
+    (drift <= allowed, Some(dst_dur))
+}
+
+pub(crate) fn ffmpeg_total_us(duration: Option<f64>) -> u64 {
+    if let Some(d) = duration {
+        if d > 0.0 {
+            return (d * 1_000_000.0) as u64;
+        }
+    }
+    0
 }
 
 pub fn is_compressed_output(file_path: &Path) -> bool {

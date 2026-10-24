@@ -7,6 +7,7 @@ mod error;
 mod index;
 mod messages;
 mod pipeline;
+mod preview;
 mod probe;
 mod utils;
 

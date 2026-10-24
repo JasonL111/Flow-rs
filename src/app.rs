@@ -34,6 +34,8 @@ pub struct FlowApp {
     size_keep_ratio: f64,
     compress_source: String,
     compress_output: String,
+    preview_source: String,
+    preview_output: String,
     index_scan_root: String,
     index_path: String,
 
@@ -43,6 +45,7 @@ pub struct FlowApp {
     logs: Vec<(String, LogLevel)>,
     selected_action: AppAction,
     show_compress_dialog: bool,
+    show_preview_dialog: bool,
     show_index_dialog: bool,
     pipeline_pending: bool,
 
@@ -92,6 +95,8 @@ impl Default for FlowApp {
             size_keep_ratio: DEFAULT_SIZE_KEEP_RATIO,
             compress_source: String::new(),
             compress_output: String::new(),
+            preview_source: String::new(),
+            preview_output: String::new(),
             index_scan_root: String::new(),
             index_path: String::new(),
 
@@ -100,6 +105,7 @@ impl Default for FlowApp {
             logs: Vec::new(),
             selected_action: AppAction::Sort,
             show_compress_dialog: false,
+            show_preview_dialog: false,
             show_index_dialog: false,
             pipeline_pending: false,
 
@@ -136,9 +142,11 @@ impl FlowApp {
     }
 
     fn check_forbidden_paths(&mut self) -> bool {
-        let paths: [(&str, &str); 4] = [
+        let paths: [(&str, &str); 6] = [
             (&self.compress_source, "compress source"),
             (&self.compress_output, "compress output"),
+            (&self.preview_source, "preview source"),
+            (&self.preview_output, "preview output"),
             (&self.index_scan_root, "index scan root"),
             (&self.index_path, "index path"),
         ];
@@ -259,6 +267,15 @@ impl FlowApp {
             AppAction::Compress | AppAction::FullPipeline
         );
         if needs_encoder && self.encoder == EncoderType::Vaapi {
+            if let Err(e) = utils::validate_device(&self.device) {
+                self.log(e.to_string(), LogLevel::Error);
+                return;
+            }
+        }
+
+        // Preview always encodes via hevc_vaapi, independent of the
+        // compress encoder selection, so the device is mandatory here.
+        if self.selected_action == AppAction::Preview {
             if let Err(e) = utils::validate_device(&self.device) {
                 self.log(e.to_string(), LogLevel::Error);
                 return;
@@ -392,6 +409,8 @@ impl FlowApp {
         let size_keep_ratio = self.size_keep_ratio;
         let compress_source = self.compress_source.clone();
         let compress_output = self.compress_output.clone();
+        let preview_source = self.preview_source.clone();
+        let preview_output = self.preview_output.clone();
         let index_scan_root = self.index_scan_root.clone();
         let index_path = self.index_path.clone();
 
@@ -416,6 +435,16 @@ impl FlowApp {
                     None
                 } else {
                     Some(utils::resolve_path(&compress_output))
+                },
+                preview_source: if preview_source.is_empty() {
+                    None
+                } else {
+                    Some(utils::resolve_path(&preview_source))
+                },
+                preview_output: if preview_output.is_empty() {
+                    None
+                } else {
+                    Some(utils::resolve_path(&preview_output))
                 },
                 keep_original,
                 codec_mode,
@@ -472,6 +501,26 @@ impl FlowApp {
                         &cancel,
                     )
                     .map(|n| format!("compressed {} files", n))
+                }
+                AppAction::Preview => {
+                    let _ = tx.send(UiMessage::Log("--- preview ---".into()));
+                    let src = req
+                        .preview_source
+                        .as_deref()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| req.root.join("MP4"));
+                    let out = req
+                        .preview_output
+                        .as_deref()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| {
+                            std::path::PathBuf::from(format!(
+                                "{}_tiny",
+                                src.to_string_lossy().trim_end_matches('/')
+                            ))
+                        });
+                    crate::preview::preview_all(&src, &out, &req.device, req.dry_run, &tx, &cancel)
+                        .map(|n| format!("generated {} previews", n))
                 }
                 AppAction::Index => {
                     let _ = tx.send(UiMessage::Log("--- index ---".into()));
@@ -722,6 +771,7 @@ impl FlowApp {
                                 AppAction::Sort,
                                 AppAction::Filter,
                                 AppAction::Compress,
+                                AppAction::Preview,
                                 AppAction::Index,
                             ]
                             .iter()
@@ -730,6 +780,7 @@ impl FlowApp {
                                     AppAction::Sort => "Sort by extension",
                                     AppAction::Filter => "Filter low quality",
                                     AppAction::Compress => "Compress MP4",
+                                    AppAction::Preview => "Make previews (tiny)",
                                     AppAction::Index => "Sync BLAKE3 index",
                                     AppAction::FullPipeline => "▶ Full Pipeline",
                                 };
@@ -823,10 +874,16 @@ impl FlowApp {
                     } else {
                         0.0
                     };
+                    let verb = if self.selected_action == AppAction::Preview {
+                        "Previewing"
+                    } else {
+                        "Compressing"
+                    };
                     ui.add(
                         egui::ProgressBar::new(fpct)
                             .text(format!(
-                                "Compressing {} ({}/{}) — {:.0}%",
+                                "{} {} ({}/{}) — {:.0}%",
+                                verb,
                                 self.progress.detail,
                                 self.progress.file_current,
                                 self.progress.file_total,
@@ -885,6 +942,25 @@ impl FlowApp {
                 self.compress_output = out;
                 self.pipeline_pending = self.selected_action == AppAction::FullPipeline;
                 self.show_compress_dialog = true;
+            }
+            AppAction::Preview => {
+                let src = if self.preview_source.is_empty() {
+                    format!(
+                        "{}/{}",
+                        self.root.trim_end_matches('/'),
+                        crate::utils::sorted_dirs::MP4
+                    )
+                } else {
+                    self.preview_source.clone()
+                };
+                let out = if self.preview_output.is_empty() {
+                    format!("{}_tiny", src.trim_end_matches('/'))
+                } else {
+                    self.preview_output.clone()
+                };
+                self.preview_source = src;
+                self.preview_output = out;
+                self.show_preview_dialog = true;
             }
             AppAction::Index => {
                 let scan = if self.index_scan_root.is_empty() {
@@ -1008,6 +1084,49 @@ impl FlowApp {
             });
     }
 
+    fn render_preview_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_preview_dialog {
+            return;
+        }
+        egui::Window::new("Preview Settings")
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Source directory:");
+                ui.text_edit_singleline(&mut self.preview_source);
+
+                ui.label("Output directory:");
+                ui.text_edit_singleline(&mut self.preview_output);
+
+                ui.label("VAAPI device:");
+                ui.text_edit_singleline(&mut self.device);
+
+                ui.separator();
+                ui.label("Fixed settings: 1080p HEVC (VAAPI, Main10), landscape 1920x1080 /");
+                ui.label("portrait 1080x1920, VBR target = source/20, max = source/6,");
+                ui.label("audio copy, output suffix _tiny.");
+
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.show_preview_dialog = false;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Start").color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(59, 130, 246)),
+                        )
+                        .clicked()
+                    {
+                        self.show_preview_dialog = false;
+                        self.start_action();
+                    }
+                });
+            });
+    }
+
     fn render_index_dialog(&mut self, ctx: &egui::Context) {
         if !self.show_index_dialog {
             return;
@@ -1056,6 +1175,7 @@ impl eframe::App for FlowApp {
         self.render_sidebar(ui);
         self.render_main(ui);
         self.render_compress_dialog(ui.ctx());
+        self.render_preview_dialog(ui.ctx());
         self.render_index_dialog(ui.ctx());
 
         if self.running {
