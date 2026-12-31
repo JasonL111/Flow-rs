@@ -376,7 +376,8 @@ pub(crate) fn reserve_destination(
     )))
 }
 
-pub fn unique_destination(dest_dir: &Path, src: &Path) -> Result<PathBuf, crate::error::FlowError> {
+#[cfg(test)]
+fn unique_destination(dest_dir: &Path, src: &Path) -> Result<PathBuf, crate::error::FlowError> {
     reserve_destination(dest_dir, src, &mut HashSet::new())
 }
 

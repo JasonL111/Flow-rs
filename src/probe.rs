@@ -34,9 +34,28 @@ pub struct Stream {
     bit_rate: Value,
     disposition: Value,
     tags: Value,
+    side_data_list: Vec<Value>,
 }
 
 impl Stream {
+    /// FFprobe reports counter-clockwise degrees, including negative angles.
+    /// Prefer the display matrix over legacy rotate tags when both exist.
+    pub(crate) fn rotation(&self) -> Result<u16, FlowError> {
+        let rotation = self
+            .side_data_list
+            .iter()
+            .find(|data| data["side_data_type"] == "Display Matrix")
+            .and_then(|data| data.get("rotation"))
+            .or_else(|| self.tags.get("rotate"));
+        let Some(value) = rotation else { return Ok(0) };
+        let degrees = value
+            .as_f64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|n| n.is_finite() && n.rem_euclid(90.0) == 0.0)
+            .ok_or_else(|| FlowError::Other(format!("unsupported display rotation: {value}")))?;
+        Ok(degrees.rem_euclid(360.0) as u16)
+    }
+
     pub fn is_10bit(&self) -> bool {
         let pix = self.pix_fmt.to_lowercase();
         pix.contains("10le") || pix.ends_with("10be") || pix.ends_with("p10")
@@ -183,6 +202,7 @@ impl VideoInfo {
         let size = (dst.video.width, dst.video.height);
         let rotated = matches!(kind, OutputKind::Compress) && size == (height, width);
         if dst.video.codec_name != codec
+            || (matches!(kind, OutputKind::Preview(..)) && dst.video.rotation()? != 0)
             || (size != (width, height) && !rotated)
             || (!matches!(kind, OutputKind::Preview(..))
                 && !self.video.preserves_video_metadata(&dst.video))
@@ -236,33 +256,10 @@ pub fn ffprobe_duration(file_path: &Path, cancel: &AtomicBool) -> Result<f64, Fl
         .ok_or_else(|| FlowError::Other(format!("invalid duration for {}", file_path.display())))
 }
 
-pub fn ffprobe_video_codec(file_path: &Path, cancel: &AtomicBool) -> Result<String, FlowError> {
-    let out = probe(
-        file_path,
-        cancel,
-        &[
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_name",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ],
-    )?;
-    let name = String::from_utf8_lossy(&out).trim().to_lowercase();
-    if name.is_empty() {
-        return Err(FlowError::Other(format!(
-            "no video codec for {}",
-            file_path.display()
-        )));
-    }
-    Ok(name)
-}
-
 pub fn ffprobe_video_info(file_path: &Path, cancel: &AtomicBool) -> Result<VideoInfo, FlowError> {
     let out = probe(file_path, cancel, &[
         "-show_entries",
-        "format=duration,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,color_space,color_range,color_transfer,color_primaries,bit_rate,duration:stream_disposition=attached_pic:stream_tags=language,title:chapter=start_time,end_time:chapter_tags=title",
+        "format=duration,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,color_space,color_range,color_transfer,color_primaries,bit_rate,duration:stream_disposition=attached_pic:stream_tags=language,title,rotate:stream_side_data=side_data_type,rotation:chapter=start_time,end_time:chapter_tags=title",
         "-of", "json",
     ])?;
     parse_video_info(&out)
@@ -317,6 +314,21 @@ mod tests {
         assert!(!utils::verify_duration(1.0, 0.5));
         assert!(utils::verify_duration(4.0, 4.05));
         assert!(!utils::verify_duration(4.0, 4.11));
+    }
+
+    #[test]
+    fn preview_with_residual_rotation_is_rejected() {
+        let src = parse(&clip("h264", json!(4))).unwrap();
+        let mut output = clip("hevc", json!(4));
+        let preview = OutputKind::Preview(320, 180);
+        src.verify_output(&parse(&output).unwrap(), preview)
+            .unwrap();
+        output["streams"][0]["side_data_list"] = json!([
+            {"side_data_type":"Display Matrix","rotation":-90}
+        ]);
+        assert!(src
+            .verify_output(&parse(&output).unwrap(), preview)
+            .is_err());
     }
 
     #[test]

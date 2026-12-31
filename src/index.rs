@@ -7,6 +7,9 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc::Sender, Arc};
 
+use rustix::fs::{fgetxattr, fsetxattr, XattrFlags};
+use rustix::io::Errno;
+
 use crate::error::FlowError;
 use crate::messages::UiMessage;
 use crate::process::{self, check_cancel, Profile};
@@ -138,8 +141,57 @@ fn load_index(path: &Path, cancel: &AtomicBool) -> Result<(Option<Source>, Entri
     Ok((Some(source), entries))
 }
 
-pub fn validate_target(path: &Path) -> Result<(), FlowError> {
-    load_index(path, &AtomicBool::new(false)).map(|_| ())
+// Keep b3sum records portable and byte-compatible. On filesystems supporting
+// user attributes, remember the local scan directory on the staged index
+// itself. The attribute travels with its inode across publication/recovery.
+// It is a guard against operator mistakes, not proof of authenticity.
+const SCAN_ROOT: &str = "user.flow.scan-root-v1";
+type RootId = [u8; 16];
+
+fn root_id(scan: &Path) -> Result<RootId, FlowError> {
+    storage::validate_dir(scan)?;
+    let metadata = fs::metadata(scan)?;
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&metadata.dev().to_le_bytes());
+    bytes[8..].copy_from_slice(&metadata.ino().to_le_bytes());
+    Ok(bytes)
+}
+
+fn bound_root(source: &Source) -> Result<Option<RootId>, FlowError> {
+    let mut id = [0; 16];
+    match fgetxattr(source.reader()?, SCAN_ROOT, &mut id[..]) {
+        Ok(16) => Ok(Some(id)),
+        Ok(_) => Err(FlowError::Other(
+            "invalid index scan directory marker".into(),
+        )),
+        Err(Errno::NODATA | Errno::NOTSUP) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn verify_root(original: Option<&Source>, scan: &Path) -> Result<bool, FlowError> {
+    let Some(source) = original else {
+        return Ok(false);
+    };
+    let Some(expected) = bound_root(source)? else {
+        return Ok(false);
+    };
+    if expected != root_id(scan)? {
+        return Err(FlowError::Other(format!(
+            "index belongs to a different scan directory; check {} or select a new .b3 file",
+            scan.display()
+        )));
+    }
+    Ok(true)
+}
+
+pub fn validate_target_for_scan(
+    path: &Path,
+    scan: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), FlowError> {
+    let (original, _) = load_index(path, cancel)?;
+    verify_root(original.as_ref(), scan).map(drop)
 }
 
 // Keep a compact snapshot rather than an open descriptor per file. Detect
@@ -224,6 +276,7 @@ fn write_index(
     path: &Path,
     original: Option<&Source>,
     entries: &Entries,
+    root: RootId,
     cancel: &AtomicBool,
 ) -> Result<(), FlowError> {
     check_cancel(cancel)?;
@@ -236,6 +289,10 @@ fn write_index(
             writeln!(writer, "{digest}  {name}")?;
         }
         writer.flush()?;
+    }
+    match fsetxattr(temp.writer(), SCAN_ROOT, &root, XattrFlags::empty()) {
+        Ok(()) | Err(Errno::NOTSUP) => (),
+        Err(e) => return Err(e.into()),
     }
     check_cancel(cancel)?;
     match original {
@@ -271,16 +328,21 @@ pub fn sync_blake3_index(
         }
     };
     let (original, mut entries) = load_index(&path, cancel)?;
+    let directory = root_id(scan_root)?;
+    let bound = verify_root(original.as_ref(), scan_root)?;
     let files = scan(scan_root, cancel)?;
-    // Old Flow versions flattened nested paths. Never guess which file a
-    // pre-existing basename belongs to or re-baseline it under a new key.
-    for name in files.keys() {
-        check_cancel(cancel)?;
-        if let Some((_, base)) = name.rsplit_once('/') {
-            if entries.contains_key(base) && !entries.contains_key(name) {
-                return Err(FlowError::Other(format!(
+    // Only unmarked, entirely flat lists can be legacy basename-only
+    // indexes. A modern root file and a nested namesake are distinct keys.
+    let potentially_flattened = !bound && !entries.keys().any(|key| key.contains('/'));
+    if potentially_flattened {
+        for name in files.keys() {
+            check_cancel(cancel)?;
+            if let Some((_, base)) = name.rsplit_once('/') {
+                if entries.contains_key(base) && !entries.contains_key(name) {
+                    return Err(FlowError::Other(format!(
                     "ambiguous legacy index entry {base} for {name}; keep the original and select a new .b3 file"
                 )));
+                }
             }
         }
     }
@@ -292,9 +354,9 @@ pub fn sync_blake3_index(
             "warning: retaining missing index entry: {name}"
         )));
     }
-    if missing > 0 && missing == entries.len() && !files.is_empty() {
-        let _ = tx.send(UiMessage::Log(
-            "warning: no existing index entries match this directory".into(),
+    if !bound && missing > 0 && missing == entries.len() && !files.is_empty() {
+        return Err(FlowError::Other(
+            "no existing index entries match this directory; verify the scan root or select a new .b3 file".into(),
         ));
     }
     let mut added = 0;
@@ -326,12 +388,12 @@ pub fn sync_blake3_index(
 
     check_cancel(cancel)?;
     if !dry_run && added > 0 {
-        if scan(scan_root, cancel)? != files {
+        if scan(scan_root, cancel)? != files || root_id(scan_root)? != directory {
             return Err(FlowError::Other(
                 "files changed during indexing; index not saved".into(),
             ));
         }
-        write_index(&path, original.as_ref(), &entries, cancel)?;
+        write_index(&path, original.as_ref(), &entries, directory, cancel)?;
     }
     let count = files.len() + missing;
     let action = if dry_run { "would add" } else { "added" };
@@ -366,7 +428,14 @@ mod tests {
             (" a.mp4 ".into(), "a".repeat(64)),
         ]);
         let cancel = AtomicBool::new(false);
-        write_index(&index, None, &entries, &cancel).unwrap();
+        write_index(
+            &index,
+            None,
+            &entries,
+            root_id(dir.path()).unwrap(),
+            &cancel,
+        )
+        .unwrap();
         let (_, loaded) = load_index(&index, &cancel).unwrap();
         assert_eq!(loaded, entries);
         assert_eq!(
@@ -402,7 +471,7 @@ mod tests {
             "x".repeat(5000),
         ] {
             fs::write(&index, &invalid).unwrap();
-            assert!(validate_target(&index).is_err());
+            assert!(validate_target_for_scan(&index, root, &AtomicBool::default()).is_err());
             assert!(sync(root, &index, false).is_err());
             assert_eq!(fs::read_to_string(&index).unwrap(), invalid);
         }
@@ -417,10 +486,10 @@ mod tests {
         fs::write(&index, &original).unwrap();
         let link = root.join("link.b3");
         fs::hard_link(&index, &link).unwrap();
-        assert!(validate_target(&index).is_err());
+        assert!(validate_target_for_scan(&index, root, &AtomicBool::default()).is_err());
         fs::remove_file(&link).unwrap();
         symlink(&index, &link).unwrap();
-        assert!(validate_target(&link).is_err());
+        assert!(validate_target_for_scan(&link, root, &AtomicBool::default()).is_err());
         assert!(sync(root, &index, false).is_err());
         fs::remove_file(&link).unwrap();
         fs::write(root.join("bad\nname.mp4"), b"x").unwrap();
@@ -481,13 +550,134 @@ mod tests {
         let index = dir.path().join("test.b3");
         let cancel = AtomicBool::new(false);
         let entries = Entries::from([("a".into(), "f".repeat(64))]);
-        write_index(&index, None, &entries, &cancel).unwrap();
+        write_index(
+            &index,
+            None,
+            &entries,
+            root_id(dir.path()).unwrap(),
+            &cancel,
+        )
+        .unwrap();
         let (original, _) = load_index(&index, &cancel).unwrap();
         fs::rename(&index, dir.path().join("old.b3")).unwrap();
         fs::write(&index, b"keep me").unwrap();
-        assert!(write_index(&index, original.as_ref(), &entries, &cancel).is_err());
-        assert!(write_index(&index, None, &entries, &cancel).is_err());
+        assert!(write_index(
+            &index,
+            original.as_ref(),
+            &entries,
+            root_id(dir.path()).unwrap(),
+            &cancel
+        )
+        .is_err());
+        assert!(write_index(
+            &index,
+            None,
+            &entries,
+            root_id(dir.path()).unwrap(),
+            &cancel
+        )
+        .is_err());
         assert_eq!(fs::read(&index).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn refuses_unrelated_unmarked_index_even_during_preview() {
+        let dir = tempdir();
+        let root = dir.path();
+        let index = root.join("existing.b3");
+        let baseline = format!("{}  old.mp4\n", "b".repeat(64));
+        fs::write(&index, &baseline).unwrap();
+        fs::write(root.join("new.mp4"), b"new").unwrap();
+        for dry in [true, false] {
+            let error = sync(root, &index, dry).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("no existing index entries match"));
+            assert_eq!(fs::read_to_string(&index).unwrap(), baseline);
+        }
+    }
+
+    #[test]
+    fn directory_binding_rejects_another_root_with_overlapping_names() {
+        let dir = tempdir();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let index = dir.path().join("shared.b3");
+        for root in [&a, &b] {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("same.mp4"), b"unchanged").unwrap();
+        }
+        let entries = Entries::from([("same.mp4".into(), "f".repeat(64))]);
+        let cancel = AtomicBool::new(false);
+        write_index(&index, None, &entries, root_id(&a).unwrap(), &cancel).unwrap();
+        let original = fs::read(&index).unwrap();
+        let guard = Source::open(&index).unwrap();
+        let linked = bound_root(&guard).unwrap().is_some();
+        if !linked {
+            // Filesystems without user attributes retain the legacy fallback.
+            assert!(matches!(
+                rustix::fs::fgetxattr(guard.reader().unwrap(), SCAN_ROOT, &mut [0u8; 16][..]),
+                Err(Errno::NOTSUP)
+            ));
+            return;
+        }
+        validate_target_for_scan(&index, &a, &cancel).unwrap();
+        assert!(validate_target_for_scan(&index, &b, &cancel).is_err());
+        fs::write(b.join("new.mp4"), b"new").unwrap();
+        for dry in [true, false] {
+            assert!(sync(&b, &index, dry)
+                .unwrap_err()
+                .to_string()
+                .contains("different scan directory"));
+        }
+        assert_eq!(fs::read(&index).unwrap(), original);
+    }
+
+    #[test]
+    #[ignore = "requires b3sum"]
+    fn incremental_namesakes_preserve_the_root_baseline_with_or_without_a_marker() {
+        for unmarked in [false, true] {
+            let dir = tempdir();
+            let root = dir.path();
+            let index = root.join("test.b3");
+            fs::create_dir(root.join("A")).unwrap();
+            fs::write(root.join("camera.mp4"), b"root").unwrap();
+            fs::write(root.join("A/other.mp4"), b"other").unwrap();
+            assert_eq!(sync(root, &index, false).unwrap(), 2);
+            let baseline = fs::read(&index).unwrap();
+            if unmarked {
+                // Recreate from ordinary BLAKE3 text, as with a portable backup.
+                fs::rename(&index, root.join("backup.b3")).unwrap();
+                fs::write(&index, &baseline).unwrap();
+            }
+            fs::write(root.join("A/camera.mp4"), b"nested").unwrap();
+            assert_eq!(sync(root, &index, true).unwrap(), 3);
+            assert_eq!(fs::read(&index).unwrap(), baseline);
+            assert_eq!(sync(root, &index, false).unwrap(), 3);
+            let check = || {
+                Command::new(utils::b3sum_bin())
+                    .current_dir(root)
+                    .arg("-c")
+                    .arg(&index)
+                    .output()
+                    .unwrap()
+            };
+            assert!(check().status.success());
+            let old = fs::read(&index).unwrap();
+            fs::write(root.join("camera.mp4"), b"changed").unwrap();
+            assert_eq!(sync(root, &index, false).unwrap(), 3);
+            assert_eq!(fs::read(&index).unwrap(), old);
+            let result = check();
+            assert!(!result.status.success());
+            let messages = format!(
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(
+                messages.contains("camera.mp4: FAILED") && messages.contains("A/camera.mp4: OK")
+            );
+        }
     }
 
     #[test]

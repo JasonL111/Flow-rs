@@ -37,5 +37,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: cargo install --locked --version 0.23.0 cargo-audit
+      # The 0.23.0 package locks four withdrawn crates. Pin RustSec's
+      # reviewed source and lockfile together until the next release.
+      - name: Install the pinned Cargo.lock scanner
+        run: >-
+          cargo install --locked --no-default-features
+          --git https://github.com/RustSec/rustsec.git
+          --rev 0e47441c42f3831647f81fb7f430d818d266ef6d cargo-audit
       - run: cargo audit --deny unsound --deny yanked

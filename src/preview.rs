@@ -6,7 +6,7 @@ use std::sync::{mpsc::Sender, Arc};
 use crate::compress::{ffmpeg_cmd, run_encoder, verify_output};
 use crate::error::FlowError;
 use crate::messages::UiMessage;
-use crate::probe::{ffprobe_video_info, OutputKind, INPUT_OPTIONS};
+use crate::probe::{ffprobe_video_info, OutputKind, Stream, INPUT_OPTIONS};
 use crate::process::check_cancel;
 use crate::storage::{self, Source};
 use crate::utils::{self, TINY_TAG};
@@ -63,6 +63,23 @@ pub fn preview_all(
     )
 }
 
+/// Use the displayed orientation rather than the encoded frame dimensions.
+/// VAAPI frames do not consistently receive FFmpeg's software autorotation.
+fn preview_layout(video: &Stream) -> Result<(u32, u32, Option<&'static str>), FlowError> {
+    let rotation = video.rotation()?;
+    let (width, height, transpose) = match rotation {
+        90 => (video.height, video.width, Some("cclock")),
+        180 => (video.width, video.height, Some("reversal")),
+        270 => (video.height, video.width, Some("clock")),
+        _ => (video.width, video.height, None),
+    };
+    if height > width {
+        Ok((1080, 1920, transpose))
+    } else {
+        Ok((1920, 1080, transpose))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preview_file(
     file_path: &Path,
@@ -86,11 +103,7 @@ fn preview_file(
     let source = Source::open(file_path)?;
     let input = source.child_path();
     let info = ffprobe_video_info(&input, cancel)?;
-    let (out_w, out_h) = if info.video.height > info.video.width {
-        (1080, 1920)
-    } else {
-        (1920, 1080)
-    };
+    let (out_w, out_h, transpose) = preview_layout(&info.video)?;
     let bitrate = info
         .bit_rate
         .ok_or_else(|| FlowError::Other("cannot read bitrate".into()))?;
@@ -129,11 +142,20 @@ fn preview_file(
             "-hwaccel_output_format",
             "vaapi",
         ])
-        .args(INPUT_OPTIONS)
-        .arg("-i")
+        .args(INPUT_OPTIONS);
+    let scale = format!("scale_vaapi=w={out_w}:h={out_h}:format=p010");
+    let filter = if let Some(direction) = transpose {
+        // Apply the matrix exactly once, and write upright pixels without a
+        // second rotation instruction for the player.
+        cmd.args(["-display_rotation:v:0", "0", "-noautorotate"]);
+        format!("transpose_vaapi=dir={direction},{scale}")
+    } else {
+        scale
+    };
+    cmd.arg("-i")
         .arg(&input)
         .args(["-map", "0:v:0", "-map", "0:a?", "-vf"])
-        .arg(format!("scale_vaapi=w={out_w}:h={out_h}:format=p010"))
+        .arg(filter)
         .args([
             "-c:v",
             "hevc_vaapi",
@@ -191,6 +213,80 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn preview_uses_display_rotation_before_scaling_without_a_gpu() {
+        use serde_json::json;
+        for (degrees, expected) in [
+            (0, (1920, 1080, None)),
+            (90, (1080, 1920, Some("cclock"))),
+            (180, (1920, 1080, Some("reversal"))),
+            (270, (1080, 1920, Some("clock"))),
+            (-90, (1080, 1920, Some("clock"))),
+            (-270, (1080, 1920, Some("cclock"))),
+        ] {
+            let video: Stream = serde_json::from_value(json!({
+                "width": 320, "height": 240, "tags": {"rotate":"180"},
+                "side_data_list": [{"side_data_type":"other"},
+                    {"side_data_type":"Display Matrix", "rotation":degrees}]
+            }))
+            .unwrap();
+            assert_eq!(preview_layout(&video).unwrap(), expected);
+        }
+        let vertical: Stream = serde_json::from_value(json!({
+            "width":240, "height":320, "tags":{"rotate":"90"}
+        }))
+        .unwrap();
+        assert_eq!(
+            preview_layout(&vertical).unwrap(),
+            (1920, 1080, Some("cclock"))
+        );
+        let invalid: Stream = serde_json::from_value(json!({
+            "width":240, "height":320, "tags":{"rotate":"45"}
+        }))
+        .unwrap();
+        assert!(preview_layout(&invalid).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with -display_rotation and FFprobe, no GPU"]
+    fn rotated_mp4_preview_plan_reads_the_display_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        let input = dir.path().join("clips");
+        let out = dir.path().join("output");
+        fs::create_dir(&input).unwrap();
+        assert!(Command::new(utils::ffmpeg_bin())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=320x240:rate=2:duration=2",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        for degrees in ["90", "270"] {
+            assert!(Command::new(utils::ffmpeg_bin())
+                .args(["-v", "error", "-display_rotation:v:0", degrees, "-i"])
+                .arg(&source)
+                .args(["-c", "copy"])
+                .arg(input.join(format!("turn-{degrees}.mp4")))
+                .status()
+                .unwrap()
+                .success());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let count = preview_all(&input, &out, "", true, &tx, &Arc::default()).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(rx.try_iter().filter(|m| matches!(m,UiMessage::Log(s) if s.starts_with("would preview:") && s.contains("(1080x1920,"))).count(), 2);
+        assert!(!out.exists());
+    }
 
     /// Run explicitly with the VAAPI integration suite on supported hardware.
     #[test]

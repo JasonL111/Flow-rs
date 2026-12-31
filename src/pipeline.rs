@@ -3,16 +3,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc::Sender, Arc};
 
-use crate::compress::{compress_opened_mp4, should_compress_codec, EncoderConfig};
+use crate::compress::{reserve_fixed, CompressionPlan, EncoderConfig};
 use crate::error::FlowError;
-use crate::index::{sync_blake3_index, validate_target};
+use crate::index::{sync_blake3_index, validate_target_for_scan};
 use crate::messages::UiMessage;
-use crate::probe::{ffprobe_duration, ffprobe_video_codec};
+use crate::probe::{ffprobe_duration, ffprobe_video_info, VideoInfo};
 use crate::process::check_cancel;
 use crate::storage::{self, Source};
 use crate::utils::{
     self, compressed_companion_path, existing_output, is_compressed_output, occupied,
-    oth_companion_path, reserve_destination, sorted_dirs, Scan, VIDEO_EXTS,
+    reserve_destination, sorted_dirs, Scan, VIDEO_EXTS,
 };
 
 fn log(tx: &Sender<UiMessage>, line: impl Into<String>) {
@@ -224,6 +224,75 @@ fn filter_excluding(
     })
 }
 
+enum CompressionAction {
+    Skip(String),
+    Transfer(PathBuf),
+    Encode(Box<CompressionPlan>),
+}
+
+fn inspect_input(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<(std::fs::Metadata, Option<VideoInfo>), FlowError> {
+    let source = Source::open(path)?;
+    if source.metadata().len() == 0 {
+        return Err(FlowError::Other("empty input file".into()));
+    }
+    // Tagged files are already processed. Only the general mode transfers
+    // them as-is; a codec-specific job must never relocate them.
+    let info = if is_compressed_output(path) {
+        None
+    } else {
+        Some(ffprobe_video_info(&source.child_path(), cancel)?)
+    };
+    source.check()?;
+    Ok((source.metadata().clone(), info))
+}
+
+fn plan_compression(
+    path: &Path,
+    output_dir: &Path,
+    info: Option<VideoInfo>,
+    encoder: &EncoderConfig,
+    keep_original: bool,
+    codec_mode: &str,
+    reserved: &mut HashSet<PathBuf>,
+) -> Result<CompressionAction, FlowError> {
+    use CompressionAction::*;
+    let tagged = info.is_none();
+    if let Some(info) = info {
+        let codec = info.video.codec_name.as_str();
+        if codec_mode == "hevc_only" && !matches!(codec, "hevc" | "h265") {
+            return Ok(Skip(format!("codec={codec}")));
+        }
+        if codec != "av1" {
+            let plan =
+                CompressionPlan::new(path, output_dir, info, keep_original, encoder, reserved)?;
+            return Ok(Encode(Box::new(plan)));
+        }
+    } else if codec_mode == "hevc_only" {
+        return Ok(Skip("already tagged".into()));
+    }
+
+    if path.parent() == Some(output_dir) && (tagged || !keep_original) {
+        return Ok(Skip("already at destination".into()));
+    }
+    let dest = if tagged {
+        output_dir.join(path.file_name().unwrap_or_default())
+    } else {
+        compressed_companion_path(path, output_dir)
+    };
+    if existing_output(&dest)? {
+        if !tagged && !keep_original {
+            return Ok(Transfer(reserve_destination(output_dir, path, reserved)?));
+        }
+        reserve_fixed(&dest, reserved)?;
+        return Ok(Skip(format!("destination exists: {}", dest.display())));
+    }
+    reserve_fixed(&dest, reserved)?;
+    Ok(Transfer(dest))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compress_all_mp4(
     source_dir: &Path,
@@ -238,19 +307,36 @@ pub fn compress_all_mp4(
     check_cancel(cancel)?;
     storage::validate_output(output_dir)?;
     let files = utils::iter_files(source_dir, Scan::Compress, &[output_dir], cancel)?;
-    // Companion and tagged outputs use a flat namespace. Refuse ambiguous
-    // inputs up front rather than silently skipping the second recording.
-    let mut names = HashSet::new();
-    for path in &files {
-        check_cancel(cancel)?;
-        if (keep_original || is_compressed_output(path)) && !names.insert(path.file_name()) {
-            return Err(FlowError::Other(format!(
-                "multiple inputs share the same output name: {}",
-                path.display()
-            )));
-        }
+    if !matches!(codec_mode, "hevc_only" | "non_av1") {
+        return Err(FlowError::Other(format!(
+            "unknown codec mode: {codec_mode}"
+        )));
     }
     let mut transfers = Transfers::new(dry_run, tx, cancel);
+    // Preflight the actual destination names, not just the input basenames.
+    // Keep the probe results but release descriptors between files. Verify
+    // the reopened input still matches the probe before doing any work.
+    let mut jobs = Vec::with_capacity(files.len());
+    for path in &files {
+        check_cancel(cancel)?;
+        match inspect_input(path, cancel) {
+            Ok((metadata, info)) => {
+                let action = plan_compression(
+                    path,
+                    output_dir,
+                    info,
+                    encoder,
+                    keep_original,
+                    codec_mode,
+                    &mut transfers.reserved,
+                )?;
+                jobs.push(Ok((metadata, action)));
+            }
+            Err(FlowError::Cancelled) => return Err(FlowError::Cancelled),
+            Err(e) => jobs.push(Err(e)),
+        }
+    }
+    let mut jobs = jobs.into_iter();
     run_batch(
         "compress",
         files,
@@ -258,87 +344,23 @@ pub fn compress_all_mp4(
         tx,
         cancel,
         |path, current, total| {
+            let (before, action) = jobs.next().expect("one plan per input")?;
             let source = Source::open(path)?;
-            if source.metadata().len() == 0 {
-                return Err(FlowError::Other("empty input file".into()));
+            if !storage::current(&before, source.metadata()) {
+                return Err(FlowError::Other("input changed since inspection".into()));
             }
-            let tagged = is_compressed_output(path);
-            let should_encode = if tagged {
-                false
-            } else {
-                let codec = ffprobe_video_codec(&source.child_path(), cancel)?;
-                source.check()?;
-                let (encode, reason) = should_compress_codec(Some(&codec), codec_mode);
-                if !encode && reason != "already av1" {
+            match action {
+                CompressionAction::Skip(reason) => {
                     log(tx, format!("skipped: {} ({reason})", path.display()));
-                    return Ok(false);
+                    Ok(false)
                 }
-                encode
-            };
-            check_cancel(cancel)?;
-            let companion = compressed_companion_path(path, output_dir);
-            if !should_encode {
-                // Tagged files keep their names. Untagged AV1 files acquire the
-                // normal suffix unless they are already in place and not copied.
-                if path.parent() == Some(output_dir) && (tagged || !keep_original) {
-                    log(tx, format!("already at destination: {}", path.display()));
-                    return Ok(false);
+                CompressionAction::Transfer(dest) => {
+                    transfers.transfer(&source, path, &dest, keep_original)
                 }
-                let dest = if tagged {
-                    output_dir.join(path.file_name().unwrap_or_default())
-                } else {
-                    companion
-                };
-                if transfers.reserved.contains(&dest) || existing_output(&dest)? {
-                    if !tagged && !keep_original {
-                        return transfers.move_into(&source, path, output_dir);
-                    }
-                    log(
-                        tx,
-                        format!(
-                            "skipped: {} (destination exists: {})",
-                            path.display(),
-                            dest.display()
-                        ),
-                    );
-                    return Ok(false);
-                }
-                transfers.reserved.insert(dest.clone());
-                return transfers.transfer(&source, path, &dest, keep_original);
+                CompressionAction::Encode(plan) => plan.run(
+                    &source, path, encoder, dry_run, output_dir, current, total, tx, cancel,
+                ),
             }
-
-            if keep_original {
-                for dest in [&companion, &oth_companion_path(path, output_dir)] {
-                    if transfers.reserved.contains(dest) || existing_output(dest)? {
-                        log(
-                            tx,
-                            format!(
-                                "skipped: {} (companion exists: {})",
-                                path.display(),
-                                dest.display()
-                            ),
-                        );
-                        return Ok(false);
-                    }
-                }
-            }
-            let processed = compress_opened_mp4(
-                &source,
-                path,
-                encoder,
-                dry_run,
-                output_dir,
-                keep_original,
-                current,
-                total,
-                tx,
-                cancel,
-            )?;
-            if processed && dry_run && keep_original {
-                // The size gate decides the suffix during a real encode.
-                transfers.reserved.insert(companion);
-            }
-            Ok(processed)
         },
     )
 }
@@ -374,7 +396,7 @@ pub fn full_pipeline(
     }
     let mut excluded = vec![src_dir, out_dir, scan];
     if let Some(p) = index_path.as_deref() {
-        validate_target(p)?;
+        validate_target_for_scan(p, scan, cancel)?;
         excluded.push(p);
     }
     log(tx, "step 1: sort by extension");
@@ -581,6 +603,161 @@ mod tests {
             assert!(result.is_err());
         }
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn hevc_only_never_transfers_tagged_inputs() {
+        let dir = directory();
+        let root = dir.path();
+        let out = root.join("out");
+        for name in ["clip_av1.mp4", "clip_oth.mp4", "clip_qtfail.mp4"] {
+            fs::write(root.join(name), b"unchanged").unwrap();
+        }
+        for dry in [true, false] {
+            let result = compress_all_mp4(
+                root,
+                &out,
+                &encoder(),
+                dry,
+                false,
+                "hevc_only",
+                &mpsc::channel().0,
+                &Arc::default(),
+            );
+            assert_eq!(result.unwrap(), 0);
+        }
+        assert!(!out.exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    }
+
+    fn sample(path: &Path, args: &[&str]) {
+        let output = std::process::Command::new(utils::ffmpeg_bin())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=8:duration=1",
+            ])
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and FFprobe"]
+    fn conflicting_effective_outputs_stop_before_encoding() {
+        let dir = directory();
+        let root = dir.path();
+        let out = root.join("out");
+        let run = |dry| {
+            compress_all_mp4(
+                root,
+                &out,
+                &encoder(),
+                dry,
+                false,
+                "non_av1",
+                &mpsc::channel().0,
+                &Arc::default(),
+            )
+        };
+        for sub in ["A", "B"] {
+            fs::create_dir(root.join(sub)).unwrap();
+            sample(
+                &root.join(sub).join("clip.mp4"),
+                &["-map", "0:v:0", "-map", "0:v:0", "-c:v", "libx264"],
+            );
+        }
+        // Both files force retention despite Keep Originals being off.
+        for dry in [true, false] {
+            assert!(run(dry).unwrap_err().to_string().contains("clip_av1.mp4"));
+            assert!(!out.exists());
+        }
+        // A tagged transfer may also collide with another input's companion.
+        fs::rename(root.join("B/clip.mp4"), root.join("B/clip_oth.mp4")).unwrap();
+        for dry in [true, false] {
+            assert!(run(dry).unwrap_err().to_string().contains("clip_oth.mp4"));
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libsvtav1 and FFprobe"]
+    fn hevc_only_leaves_untagged_av1_in_place() {
+        let dir = directory();
+        let root = dir.path();
+        let src = root.join("source.mp4");
+        let out = root.join("out");
+        sample(&src, &["-c:v", "libsvtav1", "-preset", "12"]);
+        let before = fs::read(&src).unwrap();
+        for dry in [true, false] {
+            let count = compress_all_mp4(
+                root,
+                &out,
+                &encoder(),
+                dry,
+                false,
+                "hevc_only",
+                &mpsc::channel().0,
+                &Arc::default(),
+            )
+            .unwrap();
+            assert_eq!(count, 0);
+            assert_eq!(fs::read(&src).unwrap(), before);
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, libsvtav1 and FFprobe"]
+    fn faststart_fallback_and_legacy_qtfail_are_idempotent() {
+        let dir = directory();
+        let root = dir.path();
+        let src = root.join("clip.mp4");
+        let out = root.join("out");
+        sample(&src, &["-c:v", "libx264", "-movflags", "+faststart"]);
+        let before = fs::read(&src).unwrap();
+        let cfg = EncoderConfig::SvtAv1 {
+            preset: 12,
+            crf: 30,
+            cpu_limit: Some(1),
+            mp4_faststart: true,
+            size_keep_ratio: 0.0,
+        };
+        let run = |dry| {
+            compress_all_mp4(
+                root,
+                &out,
+                &cfg,
+                dry,
+                true,
+                "non_av1",
+                &mpsc::channel().0,
+                &Arc::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(run(false), 1);
+        let kept = out.join("clip_oth.mp4");
+        let old = out.join("clip_qtfail.mp4");
+        assert_eq!(fs::read(&kept).unwrap(), before);
+        assert!(!old.exists());
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 0);
+        fs::rename(kept, &old).unwrap();
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 0);
+        assert_eq!(fs::read(old).unwrap(), before);
+        assert_eq!(fs::read(src).unwrap(), before);
+        assert_eq!(fs::read_dir(out).unwrap().count(), 1);
     }
 
     #[test]

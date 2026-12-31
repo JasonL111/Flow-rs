@@ -67,6 +67,8 @@ Choose a dedicated media folder under **Root**. The initial root is empty. Chang
 2. Review the plan. The default input for compression and preview is `MP4/`. The suggested output folders are `MP4_C/` and `MP4_tiny/`.
 3. Uncheck **Dry Run**, run again and confirm the Live paths. Review the completed, skipped and failed counts. A failed batch stops the pipeline. Cancellation and failures leave completed work in place.
 
+An empty compression output means in-place processing. An empty index scan field means the root. These choices persist when switching to Live. Index and Full Pipeline keep separate settings. Compression checks conflicting fixed output names before encoding.
+
 Sort skips hidden entries, version-controlled project trees, managed folders and the default output folders. Full Pipeline also excludes the selected output subfolder from sorting. Keep other custom outputs outside the sorting tree. Sort and Filter preserve duplicate files using names such as `clip__1.mp4`, even when the contents match.
 
 ### Settings
@@ -79,7 +81,9 @@ Sort skips hidden entries, version-controlled project trees, managed folders and
 | **Size keep ratio** | The AV1 file must be smaller than 90% of the original by default. Otherwise Flow keeps the original content and uses `_oth` for companion files |
 | **Fast Start MP4** | Move the `moov` atom to the front. If the size test fails, try `qt-faststart`. A failed remux logs a warning and uses `_qtfail` for the unmodified content |
 
-Files tagged `_av1`, `_oth` or `_qtfail` can be copied or moved without encoding. Existing companions and previews can be skipped by name. Check their contents before relying on them. Preview targets 1/20 of the source bitrate with a 300 kb/s floor and a maximum of 1/6 of the source bitrate or the target, whichever is greater.
+In `non_av1` mode, AV1 inputs and files tagged `_av1`, `_oth` or `_qtfail` can be copied or moved without encoding. In `hevc_only` mode they stay in place. Flow avoids remuxing an already optimized Fast Start input and skips existing fallback companions. Existing companions and previews can be skipped by name. Check their contents before relying on them. Preview targets 1/20 of the source bitrate with a 300 kb/s floor and a maximum of 1/6 of the source bitrate or the target, whichever is greater.
+
+Previews use display orientation. Rotated inputs require FFmpeg with `-display_rotation` and a driver supporting `transpose_vaapi`.
 
 ### SVT-AV1 options
 
@@ -98,12 +102,15 @@ b3sum -c MP4_C.b3
 
 If your local command for `b3sum` is `b3`, use `b3 -c MP4_C.b3`. Keep a trusted copy of the baseline separately. When an old flat index has ambiguous names, preserve it and choose a new `.b3` path. Unreadable entries, links or invalid records stop indexing.
 
+On Linux filesystems supporting user attributes, newly written indexes store the scan directory device and inode in `user.flow.scan-root-v1`. This leaves the checksum text unchanged. If moving disks or recreating a directory breaks the binding, preserve the old list, verify it from the intended root and choose another file for any new baseline. Copies can lose this attribute. Flow refuses to append to an unmarked list when no old entry matches the current files.
+
 ## Safety and recovery
 
 - Run as an unprivileged user on a local Linux filesystem supporting directory locks, `renameat2` and directory sync. Moves require the same filesystem. Choose UTF-8 paths outside protected directories (including `/tmp` and `/var`). Flow rejects `..` and symlinks in selected paths. Media scans skip links.
 - Flow locks job directories and checks source identity and metadata before committing. Other software can still change files. Finish imports first, pause concurrent writers and keep backups. For untrusted media, isolate the job and deny network access even during Dry Run. The media tools access open files via `/proc/<pid>/fd`.
 - Workers inherit Linux `no_new_privs` and a minimal environment. Media inputs are restricted to local formats and protocols. Probes have 60 seconds, hashing and remuxing have one hour per file, and encodes have 24 hours with a five-minute output inactivity timeout. Per-process virtual memory caps are 4 GiB for probes/hashing, 16 GiB for remuxing and 32 GiB for encoding. Use OS isolation and quotas for untrusted input.
 - Flow checks media duration and stream properties before publishing encodes. Replaced originals and previous index versions go to a private `.flow-recovery/<id>/` next to the affected file. Verify results, restore any needed files and clean up manually to reclaim space.
+- A pending recovery slot, `.flow-recovery/pending-<device>-<inode>-<id>/`, may hold either the original or an uncommitted candidate after interruption. Preserve both copies and compare the original identity with `stat -c '%d-%i' FILE`. Verify the contents before restoring.
 - **Save task log** is off by default. When enabled for Live runs, it saves reports under `.flow-reports/` in the root. They may include filenames and require manual cleanup.
 
 ## Regression checks

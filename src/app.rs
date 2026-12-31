@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
@@ -15,6 +16,53 @@ enum LogLevel {
     Info,
     Warn,
     Error,
+}
+
+/// Keep independent choices for Index and Full Pipeline. A blank scan field
+/// explicitly means the root, so it cannot double as "not initialized yet".
+#[derive(Default)]
+struct IndexDialog {
+    scan: String,
+    file: String,
+    suggested_scan: Option<String>,
+}
+
+impl IndexDialog {
+    fn default_file(scan: &str) -> String {
+        std::path::Path::new(scan)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|base| format!("{}/{base}.b3", scan.trim_end_matches('/')))
+            .unwrap_or_default()
+    }
+
+    fn open(&mut self, output: &str) {
+        if self
+            .suggested_scan
+            .as_ref()
+            .is_some_and(|old| self.scan != *old)
+        {
+            // A user-selected scan directory is independent of the encoder.
+            return;
+        }
+        if self.suggested_scan.is_none() || self.file == Self::default_file(&self.scan) {
+            self.file = Self::default_file(output);
+        }
+        self.scan = output.to_owned();
+        self.suggested_scan = Some(self.scan.clone());
+    }
+
+    fn edit(&mut self, ui: &mut egui::Ui) {
+        ui.label("Scan directory (leave empty for root):");
+        let previous = self.scan.clone();
+        if ui.text_edit_singleline(&mut self.scan).changed()
+            && (self.file.is_empty() || self.file == Self::default_file(&previous))
+        {
+            self.file = Self::default_file(&self.scan);
+        }
+        ui.label("Index file path (auto-created if missing):");
+        ui.text_edit_singleline(&mut self.file);
+    }
 }
 
 pub struct FlowApp {
@@ -37,8 +85,12 @@ pub struct FlowApp {
     compress_output: String,
     preview_source: String,
     preview_output: String,
-    index_scan_root: String,
-    index_path: String,
+    standalone_index: IndexDialog,
+    pipeline_index: IndexDialog,
+    // The on-disk b3 format has no scan root. Remember successful jobs for
+    // this session, even if the user switches actions or changes the root.
+    index_bindings: HashMap<PathBuf, PathBuf>,
+    running_index: Option<(PathBuf, PathBuf)>,
 
     // UI state
     running: bool,
@@ -48,7 +100,6 @@ pub struct FlowApp {
     show_compress_dialog: bool,
     show_preview_dialog: bool,
     show_index_dialog: bool,
-    pipeline_pending: bool,
 
     // Worker
     cancel_flag: Arc<AtomicBool>,
@@ -96,8 +147,10 @@ impl Default for FlowApp {
             compress_output: String::new(),
             preview_source: String::new(),
             preview_output: String::new(),
-            index_scan_root: String::new(),
-            index_path: String::new(),
+            standalone_index: IndexDialog::default(),
+            pipeline_index: IndexDialog::default(),
+            index_bindings: HashMap::new(),
+            running_index: None,
 
             running: false,
             progress: ProgressState::default(),
@@ -106,7 +159,6 @@ impl Default for FlowApp {
             show_compress_dialog: false,
             show_preview_dialog: false,
             show_index_dialog: false,
-            pipeline_pending: false,
 
             cancel_flag: Arc::new(AtomicBool::new(false)),
             ui_rx: None,
@@ -142,6 +194,7 @@ impl FlowApp {
     }
 
     fn finish_worker(&mut self) {
+        self.running_index = None;
         self.running = false;
         self.progress = ProgressState::default();
         if let Some(worker) = self.worker.take() {
@@ -200,6 +253,9 @@ impl FlowApp {
                         self.log(line, level);
                     }
                     UiMessage::Done => {
+                        if let Some((file, scan)) = self.running_index.take() {
+                            self.index_bindings.insert(file, scan);
+                        }
                         self.finish_worker();
                     }
                     UiMessage::Error(e) => {
@@ -299,21 +355,34 @@ impl FlowApp {
                 })
                 .unwrap_or_default(),
         )?;
-        let index_scan_root = path(index, &self.index_scan_root, root.clone())?;
+        let settings = if action == AppAction::FullPipeline {
+            &self.pipeline_index
+        } else {
+            &self.standalone_index
+        };
+        let index_scan_root = path(index, &settings.scan, root.clone())?;
         let index_path = if let Some(scan) = &index_scan_root {
-            let path = if self.index_path.is_empty() {
+            let path = if settings.file.is_empty() {
                 let base = scan
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or_else(|| FlowError::Other("choose an explicit index file".into()))?;
                 scan.join(format!("{base}.b3"))
             } else {
-                utils::resolve_path(&self.index_path)?
+                utils::resolve_path(&settings.file)?
             };
             storage::validate_output(
                 path.parent()
                     .ok_or_else(|| FlowError::Other("invalid index path".into()))?,
             )?;
+            if let Some(previous) = self.index_bindings.get(&path) {
+                if previous != scan && utils::occupied(&path)? {
+                    return Err(FlowError::Other(format!(
+                        "Index {} was used for {} in this session. Choose a different .b3 file for {}.",
+                        path.display(), previous.display(), scan.display()
+                    )));
+                }
+            }
             Some(path)
         } else {
             None
@@ -355,6 +424,7 @@ impl FlowApp {
     }
 
     fn launch(&mut self, req: ActionRequest) {
+        self.running_index = req.index_path.clone().zip(req.index_scan_root.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel_flag.clone();
@@ -928,91 +998,82 @@ impl FlowApp {
         }
         if self.paths_root != self.root {
             self.paths_root = self.root.clone();
-            self.compress_source.clear();
-            self.compress_output.clear();
+            self.compress_source = self.default_source();
+            self.compress_output = format!("{}_C", self.compress_source);
             self.preview_source.clear();
             self.preview_output.clear();
-            self.index_scan_root.clear();
-            self.index_path.clear();
+            self.standalone_index = IndexDialog::default();
+            self.pipeline_index = IndexDialog::default();
         }
         match self.selected_action {
-            AppAction::Compress | AppAction::FullPipeline => {
-                let src = if self.compress_source.is_empty() {
-                    format!(
-                        "{}/{}",
-                        self.root.trim_end_matches('/'),
-                        crate::utils::sorted_dirs::MP4
-                    )
-                } else {
-                    self.compress_source.clone()
-                };
-                let out = if self.compress_output.is_empty() {
-                    format!("{}_C", src.trim_end_matches('/'))
-                } else {
-                    self.compress_output.clone()
-                };
-                self.compress_source = src;
-                self.compress_output = out;
-                self.pipeline_pending = self.selected_action == AppAction::FullPipeline;
-                self.show_compress_dialog = true;
-            }
+            AppAction::Compress | AppAction::FullPipeline => self.show_compress_dialog = true,
             AppAction::Preview => {
-                let src = if self.preview_source.is_empty() {
-                    format!(
-                        "{}/{}",
-                        self.root.trim_end_matches('/'),
-                        crate::utils::sorted_dirs::MP4
-                    )
-                } else {
-                    self.preview_source.clone()
-                };
-                let out = if self.preview_output.is_empty() {
-                    format!("{}_tiny", src.trim_end_matches('/'))
-                } else {
-                    self.preview_output.clone()
-                };
-                self.preview_source = src;
-                self.preview_output = out;
+                if self.preview_source.is_empty() && self.preview_output.is_empty() {
+                    self.preview_source = self.default_source();
+                    self.preview_output = format!("{}_tiny", self.preview_source);
+                }
                 self.show_preview_dialog = true;
             }
-            AppAction::Index => {
-                let scan = if self.index_scan_root.is_empty() {
-                    let out_dir = if self.compress_output.is_empty() {
-                        format!(
-                            "{}/{}_C",
-                            self.root.trim_end_matches('/'),
-                            crate::utils::sorted_dirs::MP4
-                        )
-                    } else {
-                        self.compress_output.clone()
-                    };
-                    out_dir
-                } else {
-                    self.index_scan_root.clone()
-                };
-                self.index_scan_root = scan.clone();
-                if self.index_path.is_empty() {
-                    let dir_name = std::path::Path::new(&scan)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    self.index_path = format!("{}/{}.b3", scan.trim_end_matches('/'), dir_name);
-                }
-                self.show_index_dialog = true;
-            }
-            _ => {
-                self.start_action();
-            }
+            AppAction::Index => self.open_index_dialog(),
+            _ => self.start_action(),
         }
     }
 
-    fn edit_source(ui: &mut egui::Ui, source: &mut String, output: &mut String, suffix: &str) {
-        let previous = source.clone();
-        if ui.text_edit_singleline(source).changed()
-            && *output == format!("{}{suffix}", previous.trim_end_matches('/'))
-        {
-            *output = format!("{}{suffix}", source.trim_end_matches('/'));
+    fn default_source(&self) -> String {
+        format!(
+            "{}/{}",
+            self.root.trim_end_matches('/'),
+            utils::sorted_dirs::MP4
+        )
+    }
+
+    fn open_index_dialog(&mut self) {
+        let output = if !self.compress_output.is_empty() {
+            self.compress_output.clone()
+        } else if !self.compress_source.is_empty() {
+            self.compress_source.clone()
+        } else {
+            self.default_source()
+        };
+        self.index_settings_mut().open(&output);
+        self.show_index_dialog = true;
+    }
+
+    fn index_settings_mut(&mut self) -> &mut IndexDialog {
+        if self.selected_action == AppAction::FullPipeline {
+            &mut self.pipeline_index
+        } else {
+            &mut self.standalone_index
+        }
+    }
+
+    fn confirm_compression(&mut self) {
+        self.show_compress_dialog = false;
+        if self.selected_action == AppAction::FullPipeline {
+            self.open_index_dialog();
+        } else {
+            self.start_action();
+        }
+    }
+
+    fn edit_source(
+        ui: &mut egui::Ui,
+        source: &mut String,
+        output: &mut String,
+        suffix: &str,
+        default_source: &str,
+    ) {
+        let suggested = |value: &str| {
+            let src = if value.is_empty() {
+                default_source
+            } else {
+                value
+            };
+            format!("{}{suffix}", src.trim_end_matches('/'))
+        };
+        let previous = suggested(source);
+        if ui.text_edit_singleline(source).changed() && *output == previous {
+            *output = suggested(source);
         }
     }
 
@@ -1029,14 +1090,16 @@ impl FlowApp {
                     .max_height(ui.ctx().content_rect().height() * 0.8)
                     .show(ui, |ui| {
                         ui.label("Source directory:");
+                        let default_source = self.default_source();
                         Self::edit_source(
                             ui,
                             &mut self.compress_source,
                             &mut self.compress_output,
                             "_C",
+                            &default_source,
                         );
 
-                        ui.label("Output directory:");
+                        ui.label("Output directory (leave empty for in-place processing):");
                         ui.text_edit_singleline(&mut self.compress_output);
 
                         ui.label("Codec mode:");
@@ -1067,7 +1130,6 @@ impl FlowApp {
                         ui.horizontal(|ui| {
                             if ui.button("Cancel").clicked() {
                                 self.show_compress_dialog = false;
-                                self.pipeline_pending = false;
                             }
                             if ui
                                 .add(
@@ -1078,33 +1140,7 @@ impl FlowApp {
                                 )
                                 .clicked()
                             {
-                                self.show_compress_dialog = false;
-                                if self.pipeline_pending {
-                                    self.pipeline_pending = false;
-                                    let out_dir = if self.compress_output.is_empty() {
-                                        if self.compress_source.is_empty() {
-                                            format!("{}/MP4", self.root.trim_end_matches('/'))
-                                        } else {
-                                            self.compress_source.clone()
-                                        }
-                                    } else {
-                                        self.compress_output.clone()
-                                    };
-                                    let dir_name = std::path::Path::new(&out_dir)
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                        .to_string();
-                                    self.index_scan_root = out_dir.clone();
-                                    self.index_path = format!(
-                                        "{}/{}.b3",
-                                        out_dir.trim_end_matches('/'),
-                                        dir_name
-                                    );
-                                    self.show_index_dialog = true;
-                                } else {
-                                    self.start_action();
-                                }
+                                self.confirm_compression();
                             }
                         });
                     });
@@ -1121,11 +1157,13 @@ impl FlowApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label("Source directory:");
+                let default_source = self.default_source();
                 Self::edit_source(
                     ui,
                     &mut self.preview_source,
                     &mut self.preview_output,
                     "_tiny",
+                    &default_source,
                 );
 
                 ui.label("Output directory:");
@@ -1171,22 +1209,7 @@ impl FlowApp {
                 egui::ScrollArea::vertical()
                     .max_height(ui.ctx().content_rect().height() * 0.8)
                     .show(ui, |ui| {
-                        ui.label("Scan directory (leave empty for root):");
-                        let previous = self.index_scan_root.clone();
-                        if ui.text_edit_singleline(&mut self.index_scan_root).changed() {
-                            let auto = |scan: &str| {
-                                let base = std::path::Path::new(scan).file_name()?.to_str()?;
-                                Some(format!("{}/{}.b3", scan.trim_end_matches('/'), base))
-                            };
-                            if self.index_path.is_empty()
-                                || auto(&previous).as_ref() == Some(&self.index_path)
-                            {
-                                self.index_path = auto(&self.index_scan_root).unwrap_or_default();
-                            }
-                        }
-
-                        ui.label("Index file path (auto-created if missing):");
-                        ui.text_edit_singleline(&mut self.index_path);
+                        self.index_settings_mut().edit(ui);
 
                         ui.horizontal(|ui| {
                             if ui.button("Cancel").clicked() {
@@ -1300,16 +1323,16 @@ mod tests {
         app.on_run_clicked();
         app.show_compress_dialog = false;
         app.preview_source = app.compress_source.clone();
-        app.index_scan_root = app.compress_output.clone();
-        app.index_path = format!("{}/old.b3", app.root);
+        app.standalone_index.scan = app.compress_output.clone();
+        app.standalone_index.file = format!("{}/old.b3", app.root);
         app.root = b.path().to_str().unwrap().into();
         app.on_run_clicked();
         assert_eq!(Path::new(&app.compress_output), b.path().join("MP4_C"));
         assert_eq!(Path::new(&app.compress_source), b.path().join("MP4"));
         assert!(
             app.preview_source.is_empty()
-                && app.index_scan_root.is_empty()
-                && app.index_path.is_empty()
+                && app.standalone_index.scan.is_empty()
+                && app.standalone_index.file.is_empty()
         );
         app.cpu_limit = "0".into();
         assert!(app.prepare().is_err());
@@ -1319,6 +1342,165 @@ mod tests {
         app.start_action();
         assert!(app.pending.is_some() && !app.running);
         assert_eq!(fs::read_dir(b.path()).unwrap().count(), 0);
+    }
+
+    fn wait_for_dry_run(app: &mut FlowApp) {
+        assert!(app.running && app.dry_run);
+        app.worker.take().unwrap().join().unwrap();
+        app.process_messages();
+        assert!(!app.running);
+        assert!(app.logs.iter().any(|(msg, _)| msg.contains("=== Dry Run")));
+    }
+
+    #[test]
+    fn cleared_compression_output_stays_in_place_from_preview_to_live() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let src = dir.path().join("MP4");
+        fs::create_dir(&src).unwrap();
+        let mut app = selected(dir.path(), AppAction::Compress);
+        app.on_run_clicked();
+        assert_eq!(Path::new(&app.compress_output), dir.path().join("MP4_C"));
+        app.compress_output.clear();
+        app.confirm_compression();
+        wait_for_dry_run(&mut app);
+        app.dry_run = false;
+        app.on_run_clicked();
+        assert!(app.compress_output.is_empty());
+        app.confirm_compression();
+        let live = app.pending.as_ref().unwrap();
+        assert_eq!(live.compress_source.as_ref(), Some(&src));
+        assert_eq!(live.compress_output.as_ref(), Some(&src));
+        assert!(!dir.path().join("MP4_C").exists());
+    }
+
+    #[test]
+    #[ignore = "requires b3sum"]
+    fn custom_index_uses_the_same_root_after_dry_run_and_live() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = dir.path();
+        let index = root.join("catalog.b3");
+        fs::write(root.join("first.txt"), b"first").unwrap();
+        let mut app = selected(root, AppAction::Index);
+        app.on_run_clicked();
+        app.standalone_index.scan.clear();
+        app.standalone_index.file = index.display().to_string();
+        app.show_index_dialog = false;
+        app.dry_run = false;
+        execute(&app).unwrap();
+        let first = fs::read_to_string(&index).unwrap();
+        fs::create_dir(root.join("MP4_C")).unwrap();
+        fs::write(root.join("MP4_C/new.txt"), b"new").unwrap();
+        app.dry_run = true;
+        app.start_action();
+        wait_for_dry_run(&mut app);
+        assert_eq!(fs::read_to_string(&index).unwrap(), first);
+        app.dry_run = false;
+        app.on_run_clicked();
+        app.show_index_dialog = false;
+        app.start_action();
+        let request = app.pending.take().unwrap();
+        assert_eq!(request.index_scan_root.as_deref(), Some(root));
+        let (tx, _rx) = channel();
+        FlowApp::execute(request, &tx, &Arc::default()).unwrap();
+        let catalog = fs::read_to_string(&index).unwrap();
+        assert!(catalog.contains(&first) && catalog.contains("  MP4_C/new.txt\n"));
+        let result = Command::new(utils::b3sum_bin())
+            .current_dir(root)
+            .arg("-c")
+            .arg(&index)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+    }
+
+    #[test]
+    fn index_keeps_explicit_root_and_rejects_rebinding_a_known_baseline() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = dir.path();
+        let out = root.join("MP4_C");
+        fs::create_dir(&out).unwrap();
+        let file = root.join("original.b3");
+        let baseline = format!(
+            "{}  MP4_C/clip.txt\n{}  clip.txt\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        fs::write(&file, &baseline).unwrap();
+        // Both directories contain this name. A basename match is insufficient.
+        fs::write(root.join("clip.txt"), "root").unwrap();
+        fs::write(out.join("clip.txt"), "other").unwrap();
+        let mut app = selected(root, AppAction::Index);
+        app.on_run_clicked();
+        assert_eq!(Path::new(&app.standalone_index.scan), out);
+        app.standalone_index.scan.clear();
+        app.standalone_index.file = file.display().to_string();
+        app.show_index_dialog = false;
+        app.start_action();
+        wait_for_dry_run(&mut app);
+        app.dry_run = false;
+        app.on_run_clicked();
+        assert!(app.standalone_index.scan.is_empty());
+        app.show_index_dialog = false;
+        app.start_action();
+        let live = app.pending.take().unwrap();
+        assert_eq!(live.index_scan_root.as_deref(), Some(root));
+        assert_eq!(live.index_path.as_ref(), Some(&file));
+        app.standalone_index.scan = out.display().to_string();
+        assert!(app
+            .prepare()
+            .unwrap_err()
+            .to_string()
+            .contains("different .b3"));
+        app.standalone_index.file = root.join("output.b3").display().to_string();
+        assert!(app.prepare().is_ok());
+        assert_eq!(fs::read_to_string(&file).unwrap(), baseline);
+    }
+
+    #[test]
+    fn pipeline_and_standalone_keep_independent_settings_and_reset_on_root_change() {
+        let a = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let b = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut app = selected(a.path(), AppAction::FullPipeline);
+        app.on_run_clicked();
+        app.compress_output.clear();
+        app.confirm_compression();
+        assert_eq!(Path::new(&app.pipeline_index.scan), a.path().join("MP4"));
+        app.pipeline_index.scan.clear();
+        let baseline = a.path().join("archive.b3");
+        app.pipeline_index.file = baseline.display().to_string();
+        app.show_index_dialog = false;
+        app.start_action();
+        wait_for_dry_run(&mut app);
+
+        app.selected_action = AppAction::Index;
+        app.on_run_clicked();
+        assert_eq!(Path::new(&app.standalone_index.scan), a.path().join("MP4"));
+        app.standalone_index.file = a.path().join("separate.b3").display().to_string();
+        app.show_index_dialog = false;
+        app.selected_action = AppAction::FullPipeline;
+        app.dry_run = false;
+        app.on_run_clicked();
+        app.confirm_compression();
+        app.show_index_dialog = false;
+        app.start_action();
+        let live = app.pending.take().unwrap();
+        assert_eq!(live.index_scan_root.as_deref(), Some(a.path()));
+        assert_eq!(live.index_path.as_ref(), Some(&baseline));
+        app.root = b.path().display().to_string();
+        app.on_run_clicked();
+        app.confirm_compression();
+        let out = b.path().join("MP4_C");
+        assert_eq!(Path::new(&app.pipeline_index.scan), out);
+        assert_eq!(Path::new(&app.pipeline_index.file), out.join("MP4_C.b3"));
+        assert!(app.standalone_index.file.is_empty());
+        app.show_index_dialog = false;
+        app.on_run_clicked();
+        app.compress_output = b.path().join("custom").display().to_string();
+        app.confirm_compression();
+        assert_eq!(
+            Path::new(&app.pipeline_index.file),
+            b.path().join("custom/custom.b3")
+        );
     }
 
     #[test]
@@ -1371,10 +1553,10 @@ mod tests {
             .success());
         let mut app = selected(root, AppAction::FullPipeline);
         app.on_run_clicked();
-        app.index_scan_root = app.compress_output.clone();
+        app.confirm_compression();
         let out = root.join("MP4_C");
         let index = out.join("MP4_C.b3");
-        app.index_path = index.to_str().unwrap().into();
+        assert_eq!(Path::new(&app.pipeline_index.file), index);
         execute(&app).unwrap();
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
         assert!(original.exists());
@@ -1401,6 +1583,7 @@ mod tests {
         fs::write(&encoded, b"changed media").unwrap();
         fs::write(out.join("new file.bin"), b"new file").unwrap();
         app.selected_action = AppAction::Index;
+        app.on_run_clicked();
         execute(&app).unwrap();
         let after = fs::read_to_string(&index).unwrap();
         assert!(after.starts_with(&baseline) && after.ends_with("  new file.bin\n"));

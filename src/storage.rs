@@ -30,7 +30,7 @@ fn same_content(a: &Metadata, b: &Metadata) -> bool {
         && (a.mtime(), a.mtime_nsec()) == (b.mtime(), b.mtime_nsec())
 }
 
-fn current(before: &Metadata, after: &Metadata) -> bool {
+pub(crate) fn current(before: &Metadata, after: &Metadata) -> bool {
     same_content(before, after)
         && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec())
 }
@@ -233,19 +233,14 @@ impl Source {
         fs::renameat_with(
             &self.parent,
             &self.name,
-            &recovery,
+            &recovery.slot,
             &self.name,
             RenameFlags::NOREPLACE,
         )?;
-        recovery.sync_all()?;
-        self.parent.sync_all()?;
-        if !same_content(&self.initial, &regular(&recovery, &self.name)?.metadata()?) {
-            return Err(changed(&self.path));
-        }
-        Ok(())
+        recovery.finish(self)
     }
 
-    fn recovery_dir(&self) -> Result<File> {
+    fn recovery_dir(&self) -> Result<Recovery> {
         self.check()?;
         let base = OsStr::new(".flow-recovery");
         match fs::mkdirat(&self.parent, base, Mode::RWXU) {
@@ -256,11 +251,89 @@ impl Source {
         let recovery = dir_at(&self.parent, base)?;
         check_private(&recovery)?;
         let name = unique_id()?;
-        fs::mkdirat(&recovery, &name, Mode::RWXU)?;
+        let pending = format!(
+            "pending-{}-{}-{name}",
+            self.initial.dev(),
+            self.initial.ino()
+        );
+        fs::mkdirat(&recovery, &pending, Mode::RWXU)?;
         recovery.sync_all()?;
-        let slot = dir_at(&recovery, OsStr::new(&name))?;
+        let slot = dir_at(&recovery, OsStr::new(&pending))?;
         self.file.sync_all()?;
-        Ok(slot)
+        Ok(Recovery {
+            base: recovery,
+            slot,
+            pending,
+            name,
+        })
+    }
+}
+
+// An interrupted exchange can leave either the candidate or the original in
+// the slot. Keep the expected original's device and inode in its pending name.
+// Only verified originals get the conventional <id>/<original name> layout.
+struct Recovery {
+    base: File,
+    slot: File,
+    pending: String,
+    name: String,
+}
+
+impl Recovery {
+    fn stage(&self, tmp: &mut Staged, source: &Source) -> Result<()> {
+        tmp.prepare(&source.parent)?;
+        fs::renameat_with(
+            &tmp.parent,
+            &tmp.name,
+            &self.slot,
+            &source.name,
+            RenameFlags::NOREPLACE,
+        )?;
+        tmp.pending = false;
+        self.slot.sync_all()?;
+        tmp.parent.sync_all()?;
+        Ok(())
+    }
+
+    fn exchange(&self, tmp: &Staged, source: &Source) -> Result<()> {
+        source.check()?;
+        if id(&tmp.file.metadata()?) != id(&regular(&self.slot, &source.name)?.metadata()?) {
+            return Err(changed(&source.path));
+        }
+        fs::renameat_with(
+            &self.slot,
+            &source.name,
+            &source.parent,
+            &source.name,
+            RenameFlags::EXCHANGE,
+        )?;
+        Ok(())
+    }
+
+    fn finish(self, source: &Source) -> Result<()> {
+        self.slot.sync_all()?;
+        source.parent.sync_all()?;
+        if !same_content(
+            &source.initial,
+            &regular(&self.slot, &source.name)?.metadata()?,
+        ) || id(&self.slot.metadata()?)
+            != id(&dir_at(&self.base, OsStr::new(&self.pending))?.metadata()?)
+        {
+            return Err(FlowError::Other(format!(
+                "{} changed during commit; inspect .flow-recovery/{}",
+                source.path.display(),
+                self.pending
+            )));
+        }
+        fs::renameat_with(
+            &self.base,
+            &self.pending,
+            &self.base,
+            &self.name,
+            RenameFlags::NOREPLACE,
+        )?;
+        self.base.sync_all()?;
+        Ok(())
     }
 }
 
@@ -430,43 +503,13 @@ pub fn publish(mut tmp: Staged, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// First persist the new file in a private recovery slot. One atomic exchange
-/// then places the old file there. No interval leaves the original name absent.
+/// Keep the live name continuously present. An unpublished slot remains
+/// marked pending across both sides of the atomic exchange.
 pub fn replace(mut tmp: Staged, source: &Source) -> Result<()> {
     let recovery = source.recovery_dir()?;
-    tmp.prepare(&source.parent)?;
-    fs::renameat_with(
-        &tmp.parent,
-        &tmp.name,
-        &recovery,
-        &source.name,
-        RenameFlags::NOREPLACE,
-    )?;
-    tmp.pending = false;
-    recovery.sync_all()?;
-    source.check()?;
-    if id(&tmp.file.metadata()?) != id(&regular(&recovery, &source.name)?.metadata()?) {
-        return Err(changed(&source.path));
-    }
-    fs::renameat_with(
-        &recovery,
-        &source.name,
-        &source.parent,
-        &source.name,
-        RenameFlags::EXCHANGE,
-    )?;
-    recovery.sync_all()?;
-    source.parent.sync_all()?;
-    if !same_content(
-        &source.initial,
-        &regular(&recovery, &source.name)?.metadata()?,
-    ) {
-        return Err(FlowError::Other(format!(
-            "{} changed during commit; prior entry retained in .flow-recovery",
-            source.path.display()
-        )));
-    }
-    Ok(())
+    recovery.stage(&mut tmp, source)?;
+    recovery.exchange(&tmp, source)?;
+    recovery.finish(source)
 }
 
 pub fn copy(source: &Source, dst: &Path, cancel: &AtomicBool) -> Result<()> {
@@ -546,6 +589,65 @@ mod tests {
             .collect();
         saved.sort();
         assert_eq!(saved, [b"v1-tail".to_vec(), b"v2".to_vec()]);
+    }
+
+    #[test]
+    fn failed_exchange_never_labels_the_candidate_as_an_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media.b3");
+        stdfs::write(&path, b"original").unwrap();
+        let source = Source::open(&path).unwrap();
+        let mut staged = temp_file(dir.path(), ".b3").unwrap();
+        staged.writer().write_all(b"candidate").unwrap();
+        let slot = source.recovery_dir().unwrap();
+        let base = dir.path().join(".flow-recovery");
+        let pending = base.join(&slot.pending);
+        let committed = base.join(&slot.name);
+        slot.stage(&mut staged, &source).unwrap();
+        stdfs::write(&path, b"updated concurrently").unwrap();
+        assert!(slot.exchange(&staged, &source).is_err());
+        assert!(slot.finish(&source).is_err());
+        assert!(pending
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("pending-"));
+        assert_eq!(stdfs::read(pending.join("media.b3")).unwrap(), b"candidate");
+        assert_eq!(stdfs::read(path).unwrap(), b"updated concurrently");
+        assert!(!committed.exists());
+    }
+
+    #[test]
+    fn interrupted_exchange_keeps_identity_until_original_is_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("camera.mp4");
+        stdfs::write(&path, b"original").unwrap();
+        let source = Source::open(&path).unwrap();
+        let mut staged = temp_file(dir.path(), ".mp4").unwrap();
+        staged.writer().write_all(b"candidate").unwrap();
+        let slot = source.recovery_dir().unwrap();
+        let base = dir.path().join(".flow-recovery");
+        let (dev, ino) = id(source.metadata());
+        let pending = base.join(format!("pending-{dev}-{ino}-{}", slot.name));
+        let committed = base.join(&slot.name);
+        slot.stage(&mut staged, &source).unwrap();
+        assert_ne!(
+            id(&pending.join("camera.mp4").metadata().unwrap()),
+            (dev, ino)
+        );
+        slot.exchange(&staged, &source).unwrap();
+        assert_eq!(
+            id(&pending.join("camera.mp4").metadata().unwrap()),
+            (dev, ino)
+        );
+        assert_eq!(stdfs::read(&path).unwrap(), b"candidate");
+        assert!(!committed.exists());
+        slot.finish(&source).unwrap();
+        assert_eq!(
+            stdfs::read(committed.join("camera.mp4")).unwrap(),
+            b"original"
+        );
+        assert!(!pending.exists());
     }
 
     #[test]

@@ -1,8 +1,12 @@
+use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::sync::{mpsc::Sender, Arc};
+use std::sync::mpsc::Sender;
+#[cfg(test)]
+use std::sync::Arc;
 
 use crate::error::FlowError;
 use crate::messages::UiMessage;
@@ -10,7 +14,7 @@ use crate::probe::{ffprobe_video_info, OutputKind, VideoInfo, INPUT_OPTIONS};
 use crate::process::{self, check_cancel, Profile};
 use crate::storage::{self, Source, Staged};
 use crate::utils::{
-    self, compressed_companion_path, oth_companion_path, qtfail_companion_path, unique_destination,
+    self, compressed_companion_path, oth_companion_path, qtfail_companion_path, reserve_destination,
 };
 
 pub enum EncoderConfig {
@@ -50,29 +54,20 @@ impl EncoderConfig {
             },
         }
     }
-}
 
-pub fn should_compress_codec(codec: Option<&str>, codec_mode: &str) -> (bool, String) {
-    let Some(codec) = codec else {
-        return (false, "unknown codec".into());
-    };
-    match codec_mode {
-        "hevc_only" => {
-            if codec == "hevc" || codec == "h265" {
-                return (true, String::new());
+    fn options(&self) -> (bool, f64) {
+        match self {
+            Self::Vaapi {
+                mp4_faststart,
+                size_keep_ratio,
+                ..
             }
-            if codec == "av1" {
-                return (false, "already av1".into());
-            }
-            (false, format!("skip codec={}", codec))
+            | Self::SvtAv1 {
+                mp4_faststart,
+                size_keep_ratio,
+                ..
+            } => (*mp4_faststart, *size_keep_ratio),
         }
-        "non_av1" => {
-            if codec == "av1" {
-                return (false, "already av1".into());
-            }
-            (true, String::new())
-        }
-        _ => (false, format!("unknown codec mode={}", codec_mode)),
     }
 }
 
@@ -319,20 +314,236 @@ fn commit_output(
     Ok(())
 }
 
-fn destination(
-    file_path: &Path,
-    output_dir: &Path,
-    keep_original: bool,
-    companion: fn(&Path, &Path) -> PathBuf,
-) -> Result<PathBuf, FlowError> {
-    let in_place = file_path.parent() == Some(output_dir);
-    if keep_original || in_place {
-        Ok(companion(file_path, output_dir))
-    } else {
-        unique_destination(output_dir, file_path)
+// Check only top-level MP4 box headers. A byte search would also match
+// compressed data containing "moov". Accept both standard and extended sizes.
+fn already_faststart(source: &Source, cancel: &AtomicBool) -> Result<bool, FlowError> {
+    let input = source.reader()?;
+    let len = source.metadata().len();
+    let mut offset = 0;
+    while len - offset >= 8 {
+        check_cancel(cancel)?;
+        let mut header = [0; 8];
+        input.read_exact_at(&mut header, offset)?;
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap());
+        let (size, minimum) = match size {
+            0 => (len - offset, 8),
+            1 if len - offset >= 16 => {
+                let mut extended = [0; 8];
+                input.read_exact_at(&mut extended, offset + 8)?;
+                (u64::from_be_bytes(extended), 16)
+            }
+            n => (u64::from(n), 8),
+        };
+        if size < minimum || size > len - offset {
+            return Ok(false);
+        }
+        match &header[4..] {
+            b"moov" => return Ok(true),
+            b"mdat" => return Ok(false),
+            _ => offset += size,
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn reserve_fixed(path: &Path, names: &mut HashSet<PathBuf>) -> Result<(), FlowError> {
+    if !names.insert(path.to_owned()) {
+        return Err(FlowError::Other(format!(
+            "multiple inputs share output path: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The probe determines the effective retention policy. Reserve all branches
+/// of the size gate before the first file is encoded, including remux failure.
+pub(crate) struct CompressionPlan {
+    info: VideoInfo,
+    keep: bool,
+    replace: bool,
+    encoded: PathBuf,
+    fallback: PathBuf,
+    qtfail: PathBuf,
+}
+
+impl CompressionPlan {
+    pub(crate) fn new(
+        path: &Path,
+        dir: &Path,
+        info: VideoInfo,
+        keep_original: bool,
+        encoder: &EncoderConfig,
+        names: &mut HashSet<PathBuf>,
+    ) -> Result<Self, FlowError> {
+        let keep = keep_original || info.requires_original();
+        let replace = !keep && path.parent() == Some(dir);
+        let faststart = encoder.options().0;
+        let encoded = if keep {
+            let dest = compressed_companion_path(path, dir);
+            reserve_fixed(&dest, names)?;
+            dest
+        } else if replace {
+            reserve_fixed(path, names)?;
+            path.to_owned()
+        } else {
+            reserve_destination(dir, path, names)?
+        };
+        let fallback = if keep || (replace && faststart) {
+            let dest = oth_companion_path(path, dir);
+            reserve_fixed(&dest, names)?;
+            dest
+        } else {
+            encoded.clone()
+        };
+        let qtfail = qtfail_companion_path(path, dir);
+        if faststart {
+            reserve_fixed(&qtfail, names)?;
+        }
+        Ok(Self {
+            info,
+            keep,
+            replace,
+            encoded,
+            fallback,
+            qtfail,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run(
+        &self,
+        source: &Source,
+        file_path: &Path,
+        encoder: &EncoderConfig,
+        dry_run: bool,
+        output_dir: &Path,
+        file_index: u32,
+        file_total: u32,
+        tx: &Sender<UiMessage>,
+        cancel: &AtomicBool,
+    ) -> Result<bool, FlowError> {
+        check_cancel(cancel)?;
+        let original_size = source.metadata().len();
+        let input = source.child_path();
+        let info = &self.info;
+        let log = |line| {
+            let _ = tx.send(UiMessage::Log(line));
+        };
+        if info.requires_original() {
+            log(format!(
+                "warning: {} has extra video, data or attachment tracks; original will be retained",
+                file_path.display()
+            ));
+        }
+        let keep_original = self.keep;
+        let replace_source = self.replace;
+        let dest = &self.encoded;
+        let (faststart, ratio) = encoder.options();
+        for companion in [
+            keep_original.then_some(dest),
+            (keep_original || (replace_source && faststart)).then_some(&self.fallback),
+            faststart.then_some(&self.qtfail),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if utils::existing_output(companion)? {
+                log(format!(
+                    "skipped: {} (companion exists: {})",
+                    file_path.display(),
+                    companion.display()
+                ));
+                return Ok(false);
+            }
+        }
+        if dry_run {
+            log(format!("would compress: {} -> {} (keep original: {}, final name depends on output size and Fast Start)",
+            file_path.display(), dest.display(), keep_original));
+            return Ok(true);
+        }
+
+        check_cancel(cancel)?;
+        storage::ensure_dir(output_dir)?;
+        let temp = storage::temp_file(output_dir, ".mp4")?;
+        let mut cmd = build_compress_cmd(&input, encoder, info, &temp, faststart)?;
+        run_encoder(
+            &mut cmd,
+            file_path,
+            info.duration,
+            file_index,
+            file_total,
+            tx,
+            cancel,
+        )?;
+        let size = verify_output(&temp, info, OutputKind::Compress, cancel)?;
+        if size < (original_size as f64 * ratio) as u64 {
+            commit_output(temp, source, dest, replace_source, keep_original, cancel)?;
+            log(format!(
+                "compressed: {} -> {} ({}B -> {}B)",
+                file_path.display(),
+                dest.display(),
+                original_size,
+                size
+            ));
+            return Ok(true);
+        }
+
+        drop(temp);
+        source.check()?;
+        check_cancel(cancel)?;
+        log(format!(
+            "output not smaller: {size}B >= {original_size}B * {ratio:.2}, keeping original"
+        ));
+        let needs_remux = faststart && !already_faststart(source, cancel)?;
+        if faststart && !needs_remux {
+            log(format!("already faststart: {}", file_path.display()));
+        }
+        if !needs_remux && replace_source {
+            // No content change. In particular do not rewrite the original timestamps.
+            return Ok(false);
+        }
+        let mut fallback = &self.fallback;
+        if needs_remux {
+            match remux(source, output_dir, info, cancel) {
+                Ok(remuxed) => {
+                    commit_output(remuxed, source, fallback, false, keep_original, cancel)?;
+                    log(format!(
+                        "faststart: {} -> {} (lossless remux)",
+                        file_path.display(),
+                        fallback.display()
+                    ));
+                    return Ok(true);
+                }
+                Err(FlowError::Cancelled) => return Err(FlowError::Cancelled),
+                Err(e) => {
+                    log(format!(
+                        "warning: faststart failed for {} ({e}), preserving unmodified content",
+                        file_path.display()
+                    ));
+                    fallback = &self.qtfail;
+                }
+            }
+        }
+        source.check()?;
+        check_cancel(cancel)?;
+        if keep_original {
+            storage::copy(source, fallback, cancel)?;
+        } else {
+            storage::rename(source, fallback)?;
+        }
+        log(format!(
+            "kept original: {} -> {} ({}B)",
+            file_path.display(),
+            fallback.display(),
+            original_size
+        ));
+        Ok(true)
     }
 }
 
+// Single-file entry point for the media integration tests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn compress_opened_mp4(
     source: &Source,
@@ -346,137 +557,19 @@ pub fn compress_opened_mp4(
     tx: &Sender<UiMessage>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<bool, FlowError> {
-    check_cancel(cancel)?;
-    let original_size = source.metadata().len();
-    let input = source.child_path();
-    let info = ffprobe_video_info(&input, cancel)?;
+    let info = ffprobe_video_info(&source.child_path(), cancel)?;
     source.check()?;
-    let log = |line| {
-        let _ = tx.send(UiMessage::Log(line));
-    };
-    if info.requires_original() {
-        log(format!(
-            "warning: {} has extra video, data or attachment tracks; original will be retained",
-            file_path.display()
-        ));
-    }
-    if !keep_original && info.requires_original() {
-        for companion in [
-            compressed_companion_path(file_path, output_dir),
-            oth_companion_path(file_path, output_dir),
-        ] {
-            if utils::existing_output(&companion)? {
-                log(format!(
-                    "skipped: companion exists: {}",
-                    companion.display()
-                ));
-                return Ok(false);
-            }
-        }
-    }
-    let keep_original = keep_original || info.requires_original();
-    let in_place = file_path.parent() == Some(output_dir);
-    let replace_source = !keep_original && in_place;
-    let dest = if replace_source {
-        file_path.to_path_buf()
-    } else {
-        destination(
-            file_path,
-            output_dir,
-            keep_original,
-            compressed_companion_path,
-        )?
-    };
-    if dry_run {
-        log(format!("would compress: {} -> {} (keep original: {}, final name depends on output size and Fast Start)",
-            file_path.display(), dest.display(), keep_original));
-        return Ok(true);
-    }
-
-    let (faststart, ratio) = match encoder {
-        EncoderConfig::Vaapi {
-            mp4_faststart,
-            size_keep_ratio,
-            ..
-        }
-        | EncoderConfig::SvtAv1 {
-            mp4_faststart,
-            size_keep_ratio,
-            ..
-        } => (*mp4_faststart, *size_keep_ratio),
-    };
-    check_cancel(cancel)?;
-    storage::ensure_dir(output_dir)?;
-    let temp = storage::temp_file(output_dir, ".mp4")?;
-    let mut cmd = build_compress_cmd(&input, encoder, &info, &temp, faststart)?;
-    run_encoder(
-        &mut cmd,
+    CompressionPlan::new(
         file_path,
-        info.duration,
-        file_index,
-        file_total,
-        tx,
-        cancel,
-    )?;
-    let size = verify_output(&temp, &info, OutputKind::Compress, cancel)?;
-    if size < (original_size as f64 * ratio) as u64 {
-        commit_output(temp, source, &dest, replace_source, keep_original, cancel)?;
-        log(format!(
-            "compressed: {} -> {} ({}B -> {}B)",
-            file_path.display(),
-            dest.display(),
-            original_size,
-            size
-        ));
-        return Ok(true);
-    }
-
-    drop(temp);
-    source.check()?;
-    check_cancel(cancel)?;
-    log(format!(
-        "output not smaller: {size}B >= {original_size}B * {ratio:.2}, keeping original"
-    ));
-    if !faststart && replace_source {
-        // No content change. In particular do not rewrite the original timestamps.
-        return Ok(false);
-    }
-    let mut fallback = destination(file_path, output_dir, keep_original, oth_companion_path)?;
-    if faststart {
-        match remux(source, output_dir, &info, cancel) {
-            Ok(remuxed) => {
-                commit_output(remuxed, source, &fallback, false, keep_original, cancel)?;
-                log(format!(
-                    "faststart: {} -> {} (lossless remux)",
-                    file_path.display(),
-                    fallback.display()
-                ));
-                return Ok(true);
-            }
-            Err(FlowError::Cancelled) => return Err(FlowError::Cancelled),
-            Err(e) => {
-                log(format!(
-                    "warning: faststart failed for {} ({e}), preserving unmodified content",
-                    file_path.display()
-                ));
-                fallback = qtfail_companion_path(file_path, output_dir);
-            }
-        }
-    }
-    source.check()?;
-    check_cancel(cancel)?;
-    if keep_original {
-        storage::copy(source, &fallback, cancel)?;
-    } else {
-        storage::rename(source, &fallback)?;
-    }
-    log(format!(
-        "kept original: {} -> {} ({}B)",
-        file_path.display(),
-        fallback.display(),
-        original_size
-    ));
-    Ok(true)
+        output_dir,
+        info,
+        keep_original,
+        encoder,
+        &mut HashSet::new(),
+    )?
+    .run(
+        source, file_path, encoder, dry_run, output_dir, file_index, file_total, tx, cancel,
+    )
 }
 
 #[cfg(test)]
@@ -489,6 +582,24 @@ mod tests {
         let mut temp = storage::temp_file(dir, ".mp4").unwrap();
         temp.writer().write_all(b"derived output").unwrap();
         temp
+    }
+
+    #[test]
+    fn faststart_detection_respects_top_level_and_extended_box_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.mp4");
+        let check = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            already_faststart(&Source::open(&path).unwrap(), &AtomicBool::default()).unwrap()
+        };
+        assert!(check(
+            b"\x00\x00\x00\x08ftyp\x00\x00\x00\x08moov\x00\x00\x00\x08mdat"
+        ));
+        assert!(!check(b"\x00\x00\x00\x0cfreemoov\x00\x00\x00\x08mdat"));
+        assert!(!check(b"\x00\x00\x00\x04moov"));
+        let mut extended = b"\x00\x00\x00\x01moov".to_vec();
+        extended.extend_from_slice(&16u64.to_be_bytes());
+        assert!(check(&extended));
     }
 
     #[test]
