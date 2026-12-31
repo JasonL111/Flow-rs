@@ -29,19 +29,21 @@ Flow 在 `/usr/bin` 和 `/usr/local/bin` 中查找工具。`b3sum` 也可安装�
 
 ### 1. 系统依赖
 
+Wayland 客户端绘制的窗口标题通过 Crossfont 使用 Fontconfig 和 FreeType。请安装相应的开发包和至少一种系统字体。X11、Wayland 和 AccessKit 无障碍支持保持启用。
+
 **Ubuntu / Debian**
 
 ```bash
 sudo apt update
 sudo apt install -y build-essential git libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev \
-  libgl-dev libclang-dev pkg-config ffmpeg
+  libgl-dev libclang-dev pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core ffmpeg
 ```
 
 **Fedora**
 
 ```bash
 sudo dnf install -y gcc git libXi-devel libXcursor-devel libXrandr-devel libXinerama-devel \
-  mesa-libGL-devel clang-devel pkgconf-pkg-config ffmpeg
+  mesa-libGL-devel clang-devel pkgconf-pkg-config fontconfig-devel freetype-devel dejavu-sans-fonts ffmpeg
 ```
 
 ### 2. Rust 工具链

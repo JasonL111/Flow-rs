@@ -19,11 +19,17 @@ jobs:
       - name: Install media tools and Rust components
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg b3sum libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y ffmpeg b3sum libxkbcommon-dev libwayland-dev pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           ffmpeg -version
           ffprobe -version
           b3sum --version
+      - name: Verify the Linux desktop dependency tree
+        run: |
+          cargo +stable tree --locked --edges normal --prefix none > "$RUNNER_TEMP/desktop.txt"
+          grep '^crossfont v' "$RUNNER_TEMP/desktop.txt"
+          grep '^accesskit_unix v' "$RUNNER_TEMP/desktop.txt"
+          if grep '^ttf-parser v' "$RUNNER_TEMP/desktop.txt"; then exit 1; fi
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable build --locked
