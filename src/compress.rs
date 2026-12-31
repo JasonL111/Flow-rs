@@ -1,15 +1,20 @@
+use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
+#[cfg(test)]
 use std::sync::Arc;
 
+use crate::error::FlowError;
 use crate::messages::UiMessage;
-use crate::probe::{ffprobe_container_ok, ffprobe_video_info, VideoInfo};
+use crate::probe::{ffprobe_video_info, OutputKind, VideoInfo, INPUT_OPTIONS};
+use crate::process::{self, check_cancel, Profile};
+use crate::storage::{self, Source, Staged};
 use crate::utils::{
-    compressed_companion_path, ffmpeg_total_us, oth_companion_path, qtfail_companion_path,
-    restore_timestamps, sanitize_cli_path, unique_destination, verify_duration, verify_same_file,
+    self, compressed_companion_path, oth_companion_path, qtfail_companion_path, reserve_destination,
 };
 
 pub enum EncoderConfig {
@@ -49,230 +54,499 @@ impl EncoderConfig {
             },
         }
     }
+
+    fn options(&self) -> (bool, f64) {
+        match self {
+            Self::Vaapi {
+                mp4_faststart,
+                size_keep_ratio,
+                ..
+            }
+            | Self::SvtAv1 {
+                mp4_faststart,
+                size_keep_ratio,
+                ..
+            } => (*mp4_faststart, *size_keep_ratio),
+        }
+    }
 }
 
-pub fn should_compress_codec(codec: Option<&str>, codec_mode: &str) -> (bool, String) {
-    let Some(codec) = codec else {
-        return (false, "unknown codec".into());
+pub(crate) fn ffmpeg_cmd(cpu_limit: Option<u32>) -> Result<Command, FlowError> {
+    let mut cmd = match cpu_limit {
+        Some(0) => return Err(FlowError::Other("invalid CPU limit".into())),
+        Some(n) => {
+            // Respect non-contiguous masks on containers and shared hosts.
+            let mask = rustix::thread::sched_getaffinity(None)?;
+            let cpus: Vec<_> = (0..rustix::thread::CpuSet::MAX_CPU)
+                .filter(|&i| mask.is_set(i))
+                .take(n as usize)
+                .map(|i| i.to_string())
+                .collect();
+            if cpus.len() != n as usize {
+                return Err(FlowError::Other(
+                    "CPU limit exceeds allowed affinity".into(),
+                ));
+            }
+            let mut taskset = Command::new("/usr/bin/taskset");
+            taskset
+                .arg("-c")
+                .arg(cpus.join(","))
+                .arg(utils::ffmpeg_bin());
+            taskset
+        }
+        None => Command::new(utils::ffmpeg_bin()),
     };
-    match codec_mode {
-        "hevc_only" => {
-            if codec == "hevc" || codec == "h265" {
-                return (true, String::new());
-            }
-            if codec == "av1" {
-                return (false, "already av1".into());
-            }
-            (false, format!("skip codec={}", codec))
-        }
-        "non_av1" => {
-            if codec == "av1" {
-                return (false, "already av1".into());
-            }
-            (true, String::new())
-        }
-        _ => (false, format!("unknown codec mode={}", codec_mode)),
-    }
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-nostdin",
+        "-nostats",
+        "-xerror",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+    ]);
+    Ok(cmd)
 }
 
 fn build_compress_cmd(
-    file_path: &Path,
-    device: &str,
-    target_bitrate: f64,
-    max_bitrate: f64,
+    input: &Path,
+    encoder: &EncoderConfig,
     info: &VideoInfo,
-    output_path: &Path,
-    mp4_faststart: bool,
-) -> Vec<String> {
-    let fmt_filter = if info.is_10bit() {
-        "format=p010,hwupload"
-    } else {
-        "format=nv12,hwupload"
+    output: &Path,
+    faststart: bool,
+) -> Result<Command, FlowError> {
+    let cpu_limit = match encoder {
+        EncoderConfig::SvtAv1 { cpu_limit, .. } => *cpu_limit,
+        EncoderConfig::Vaapi { .. } => None,
     };
-
-    let mut cmd = vec![
-        crate::utils::ffmpeg_bin().to_string(),
-        "-y".to_string(),
-        "-hide_banner".to_string(),
-        "-nostdin".to_string(),
-        "-nostats".to_string(),
-        "-loglevel".to_string(),
-        "error".to_string(),
-        "-progress".to_string(),
-        "pipe:1".to_string(),
-        "-vaapi_device".to_string(),
-        device.to_string(),
-        "-i".to_string(),
-        file_path.to_string_lossy().to_string(),
-        "-map".to_string(),
-        "0:v:0".to_string(),
-        "-map".to_string(),
-        "0:a?".to_string(),
-        "-map".to_string(),
-        "0:s?".to_string(),
-        "-vf".to_string(),
-        fmt_filter.to_string(),
-        "-c:v".to_string(),
-        "av1_vaapi".to_string(),
-        "-rc_mode".to_string(),
-        "VBR".to_string(),
-        "-b:v".to_string(),
-        format!("{}M", target_bitrate),
-        "-maxrate".to_string(),
-        format!("{}M", max_bitrate),
-        "-g".to_string(),
-        "240".to_string(),
-        "-quality".to_string(),
-        "1".to_string(),
-        "-c:a".to_string(),
-        "copy".to_string(),
-        "-c:s".to_string(),
-        "copy".to_string(),
-        "-map_metadata".to_string(),
-        "0".to_string(),
-        "-map_chapters".to_string(),
-        "0".to_string(),
-        "-movflags".to_string(),
-        if mp4_faststart {
-            "+faststart+use_metadata_tags".to_string()
-        } else {
-            "use_metadata_tags".to_string()
-        },
-    ];
-
-    for (flag, value) in [
-        ("color_primaries", &info.color_primaries),
-        ("color_trc", &info.color_transfer),
-        ("colorspace", &info.color_space),
-        ("color_range", &info.color_range),
-    ] {
-        if let Some(v) = value {
-            let lowered = v.to_lowercase();
-            if lowered != "unknown" && lowered != "unspecified" && lowered != "reserved" {
-                cmd.push(format!("-{}", flag));
-                cmd.push(v.clone());
-            }
+    let mut cmd = ffmpeg_cmd(cpu_limit)?;
+    if let EncoderConfig::Vaapi { device, .. } = encoder {
+        cmd.arg("-vaapi_device").arg(device);
+    }
+    cmd.args(INPUT_OPTIONS)
+        .arg("-i")
+        .arg(input)
+        .args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]);
+    let video = &info.video;
+    match encoder {
+        EncoderConfig::Vaapi {
+            target_bitrate,
+            max_bitrate,
+            ..
+        } => {
+            let filter = if video.is_10bit() {
+                "format=p010,hwupload"
+            } else {
+                "format=nv12,hwupload"
+            };
+            cmd.args([
+                "-vf",
+                filter,
+                "-c:v",
+                "av1_vaapi",
+                "-rc_mode",
+                "VBR",
+                "-b:v",
+            ])
+            .arg(format!("{target_bitrate}M"))
+            .arg("-maxrate")
+            .arg(format!("{max_bitrate}M"))
+            .args(["-quality", "1"]);
+        }
+        EncoderConfig::SvtAv1 { preset, crf, .. } => {
+            let format = if video.is_10bit() {
+                "yuv420p10le"
+            } else {
+                "yuv420p"
+            };
+            cmd.arg("-vf")
+                .arg(format!("format={format}"))
+                .args(["-c:v", "libsvtav1", "-preset"])
+                .arg(preset.to_string())
+                .arg("-crf")
+                .arg(crf.to_string())
+                .args(["-pix_fmt", format]);
         }
     }
-
-    cmd.push(sanitize_cli_path(output_path).to_string_lossy().to_string());
-    cmd
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_compress_cmd_svt_av1(
-    file_path: &Path,
-    info: &VideoInfo,
-    output_path: &Path,
-    preset: u32,
-    crf: u32,
-    mp4_faststart: bool,
-) -> Vec<String> {
-    let (vfilter, pix_fmt) = if info.is_10bit() {
-        ("format=yuv420p10le", "yuv420p10le")
-    } else {
-        ("format=yuv420p", "yuv420p")
-    };
-
-    let mut cmd = vec![
-        crate::utils::ffmpeg_bin().to_string(),
-        "-y".to_string(),
-        "-hide_banner".to_string(),
-        "-nostdin".to_string(),
-        "-nostats".to_string(),
-        "-loglevel".to_string(),
-        "error".to_string(),
-        "-progress".to_string(),
-        "pipe:1".to_string(),
-        "-i".to_string(),
-        file_path.to_string_lossy().to_string(),
-        "-map".to_string(),
-        "0:v:0".to_string(),
-        "-map".to_string(),
-        "0:a?".to_string(),
-        "-map".to_string(),
-        "0:s?".to_string(),
-        "-vf".to_string(),
-        vfilter.to_string(),
-        "-c:v".to_string(),
-        "libsvtav1".to_string(),
-        "-preset".to_string(),
-        preset.to_string(),
-        "-crf".to_string(),
-        crf.to_string(),
-        "-g".to_string(),
-        "240".to_string(),
-        "-pix_fmt".to_string(),
-        pix_fmt.to_string(),
-    ];
-
-    cmd.extend_from_slice(&[
-        "-c:a".to_string(),
-        "copy".to_string(),
-        "-c:s".to_string(),
-        "copy".to_string(),
-        "-map_metadata".to_string(),
-        "0".to_string(),
-        "-map_chapters".to_string(),
-        "0".to_string(),
-        "-movflags".to_string(),
-        if mp4_faststart {
-            "+faststart+use_metadata_tags".to_string()
+    cmd.args([
+        "-g",
+        "240",
+        "-c:a",
+        "copy",
+        "-c:s",
+        "copy",
+        "-map_metadata",
+        "0",
+        "-map_chapters",
+        "0",
+        "-movflags",
+        if faststart {
+            "+faststart+use_metadata_tags"
         } else {
-            "use_metadata_tags".to_string()
+            "use_metadata_tags"
         },
     ]);
-
     for (flag, value) in [
-        ("color_primaries", &info.color_primaries),
-        ("color_trc", &info.color_transfer),
-        ("colorspace", &info.color_space),
-        ("color_range", &info.color_range),
+        ("-color_primaries", &video.color_primaries),
+        ("-color_trc", &video.color_transfer),
+        ("-colorspace", &video.color_space),
+        ("-color_range", &video.color_range),
     ] {
         if let Some(v) = value {
-            let lowered = v.to_lowercase();
-            if lowered != "unknown" && lowered != "unspecified" && lowered != "reserved" {
-                cmd.push(format!("-{}", flag));
-                cmd.push(v.clone());
+            if !matches!(v.as_str(), "" | "unknown" | "unspecified" | "reserved") {
+                cmd.arg(flag).arg(v);
             }
         }
     }
-
-    cmd.push(sanitize_cli_path(output_path).to_string_lossy().to_string());
-    cmd
+    cmd.args(["-f", "mp4"]).arg(output);
+    Ok(cmd)
 }
 
-/// Run `qt-faststart <src> <tmp>` and return (exit_ok, last stderr lines).
-///
-/// qt-faststart is a one-shot remux tool (no progress pipe), so we simply
-/// wait for completion and capture stderr. The last 50 lines are kept to
-/// surface a useful failure message in the UI log.
-fn run_qt_faststart(src: &Path, tmp: &Path) -> (bool, Vec<String>) {
-    let output = Command::new(crate::utils::qt_faststart_bin())
-        .arg(crate::utils::sanitize_cli_path(src))
-        .arg(crate::utils::sanitize_cli_path(tmp))
-        .output();
+pub(crate) fn run_encoder(
+    cmd: &mut Command,
+    file_path: &Path,
+    duration: f64,
+    file_index: u32,
+    file_total: u32,
+    tx: &Sender<UiMessage>,
+    cancel: &AtomicBool,
+) -> Result<(), FlowError> {
+    let total_us = (duration * 1_000_000.0) as u64;
+    let filename = file_path.file_name().unwrap_or_default().to_string_lossy();
+    let progress = |ts_us| {
+        let _ = tx.send(UiMessage::FileProgress {
+            file_idx: file_index,
+            file_total,
+            ts_us,
+            total_us,
+            filename: filename.to_string(),
+        });
+    };
+    let mut last = 0;
+    let interval = (total_us / 200).max(50_000);
+    progress(0);
+    let result = process::run_ffmpeg(cmd, cancel, |line| {
+        if let Some(ts) = line
+            .trim()
+            .strip_prefix("out_time_us=")
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            if ts.saturating_sub(last) >= interval {
+                last = ts;
+                progress(ts.min(total_us));
+            }
+        }
+    })?;
+    if !result.status.success() {
+        return Err(FlowError::Other(format!(
+            "ffmpeg failed ({}): {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        )));
+    }
+    progress(total_us);
+    Ok(())
+}
 
-    match output {
-        Ok(o) => {
-            let mut lines = Vec::new();
-            for line in String::from_utf8_lossy(&o.stderr).lines() {
-                let t = line.trim();
-                if !t.is_empty() {
-                    lines.push(t.to_string());
+pub(crate) fn verify_output(
+    path: &Path,
+    info: &VideoInfo,
+    kind: OutputKind,
+    cancel: &AtomicBool,
+) -> Result<u64, FlowError> {
+    let len = fs::metadata(path)
+        .map_err(|e| FlowError::Other(format!("read output metadata failed: {e}")))?
+        .len();
+    if len == 0 {
+        return Err(FlowError::Other("empty media output".into()));
+    }
+    let output = ffprobe_video_info(path, cancel)?;
+    info.verify_output(&output, kind)?;
+    Ok(len)
+}
+
+fn remux(
+    src: &Source,
+    output_dir: &Path,
+    info: &VideoInfo,
+    cancel: &AtomicBool,
+) -> Result<Staged, FlowError> {
+    let temp = storage::temp_file(output_dir, ".mp4")?;
+    let mut cmd = Command::new(utils::qt_faststart_bin());
+    cmd.arg(src.child_path()).arg(&temp);
+    let out = process::run(&mut cmd, cancel, Profile::Remux)?;
+    if !out.status.success() {
+        return Err(FlowError::Other(format!(
+            "qt-faststart failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    verify_output(&temp, info, OutputKind::Remux, cancel)?;
+    Ok(temp)
+}
+
+// Verify the source again at the commit boundary. A staged file is published
+// only after all metadata updates are complete. A failed publication must leave
+// the source intact, and a failed source removal must not be reported as success.
+fn commit_output(
+    temp: Staged,
+    source: &Source,
+    dest: &Path,
+    replace_source: bool,
+    keep_original: bool,
+    cancel: &AtomicBool,
+) -> Result<(), FlowError> {
+    temp.restore_timestamps(source.metadata())?;
+    source.check()?;
+    check_cancel(cancel)?;
+    if replace_source {
+        storage::replace(temp, source)?;
+    } else {
+        storage::publish(temp, dest)?;
+        if !keep_original {
+            check_cancel(cancel)?;
+            source.archive()?;
+        }
+    }
+    Ok(())
+}
+
+// Check only top-level MP4 box headers. A byte search would also match
+// compressed data containing "moov". Accept both standard and extended sizes.
+fn already_faststart(source: &Source, cancel: &AtomicBool) -> Result<bool, FlowError> {
+    let input = source.reader()?;
+    let len = source.metadata().len();
+    let mut offset = 0;
+    while len - offset >= 8 {
+        check_cancel(cancel)?;
+        let mut header = [0; 8];
+        input.read_exact_at(&mut header, offset)?;
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap());
+        let (size, minimum) = match size {
+            0 => (len - offset, 8),
+            1 if len - offset >= 16 => {
+                let mut extended = [0; 8];
+                input.read_exact_at(&mut extended, offset + 8)?;
+                (u64::from_be_bytes(extended), 16)
+            }
+            n => (u64::from(n), 8),
+        };
+        if size < minimum || size > len - offset {
+            return Ok(false);
+        }
+        match &header[4..] {
+            b"moov" => return Ok(true),
+            b"mdat" => return Ok(false),
+            _ => offset += size,
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn reserve_fixed(path: &Path, names: &mut HashSet<PathBuf>) -> Result<(), FlowError> {
+    if !names.insert(path.to_owned()) {
+        return Err(FlowError::Other(format!(
+            "multiple inputs share output path: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The probe determines the effective retention policy. Reserve all branches
+/// of the size gate before the first file is encoded, including remux failure.
+pub(crate) struct CompressionPlan {
+    info: VideoInfo,
+    keep: bool,
+    replace: bool,
+    encoded: PathBuf,
+    fallback: PathBuf,
+    qtfail: PathBuf,
+}
+
+impl CompressionPlan {
+    pub(crate) fn new(
+        path: &Path,
+        dir: &Path,
+        info: VideoInfo,
+        keep_original: bool,
+        encoder: &EncoderConfig,
+        names: &mut HashSet<PathBuf>,
+    ) -> Result<Self, FlowError> {
+        let keep = keep_original || info.requires_original();
+        let replace = !keep && path.parent() == Some(dir);
+        let faststart = encoder.options().0;
+        let encoded = if keep {
+            let dest = compressed_companion_path(path, dir);
+            reserve_fixed(&dest, names)?;
+            dest
+        } else if replace {
+            reserve_fixed(path, names)?;
+            path.to_owned()
+        } else {
+            reserve_destination(dir, path, names)?
+        };
+        let fallback = if keep || (replace && faststart) {
+            let dest = oth_companion_path(path, dir);
+            reserve_fixed(&dest, names)?;
+            dest
+        } else {
+            encoded.clone()
+        };
+        let qtfail = qtfail_companion_path(path, dir);
+        if faststart {
+            reserve_fixed(&qtfail, names)?;
+        }
+        Ok(Self {
+            info,
+            keep,
+            replace,
+            encoded,
+            fallback,
+            qtfail,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run(
+        &self,
+        source: &Source,
+        file_path: &Path,
+        encoder: &EncoderConfig,
+        dry_run: bool,
+        output_dir: &Path,
+        file_index: u32,
+        file_total: u32,
+        tx: &Sender<UiMessage>,
+        cancel: &AtomicBool,
+    ) -> Result<bool, FlowError> {
+        check_cancel(cancel)?;
+        let original_size = source.metadata().len();
+        let input = source.child_path();
+        let info = &self.info;
+        let log = |line| {
+            let _ = tx.send(UiMessage::Log(line));
+        };
+        if info.requires_original() {
+            log(format!(
+                "warning: {} has extra video, data or attachment tracks; original will be retained",
+                file_path.display()
+            ));
+        }
+        let keep_original = self.keep;
+        let replace_source = self.replace;
+        let dest = &self.encoded;
+        let (faststart, ratio) = encoder.options();
+        for companion in [
+            keep_original.then_some(dest),
+            (keep_original || (replace_source && faststart)).then_some(&self.fallback),
+            faststart.then_some(&self.qtfail),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if utils::existing_output(companion)? {
+                log(format!(
+                    "skipped: {} (companion exists: {})",
+                    file_path.display(),
+                    companion.display()
+                ));
+                return Ok(false);
+            }
+        }
+        if dry_run {
+            log(format!("would compress: {} -> {} (keep original: {}, final name depends on output size and Fast Start)",
+            file_path.display(), dest.display(), keep_original));
+            return Ok(true);
+        }
+
+        check_cancel(cancel)?;
+        storage::ensure_dir(output_dir)?;
+        let temp = storage::temp_file(output_dir, ".mp4")?;
+        let mut cmd = build_compress_cmd(&input, encoder, info, &temp, faststart)?;
+        run_encoder(
+            &mut cmd,
+            file_path,
+            info.duration,
+            file_index,
+            file_total,
+            tx,
+            cancel,
+        )?;
+        let size = verify_output(&temp, info, OutputKind::Compress, cancel)?;
+        if size < (original_size as f64 * ratio) as u64 {
+            commit_output(temp, source, dest, replace_source, keep_original, cancel)?;
+            log(format!(
+                "compressed: {} -> {} ({}B -> {}B)",
+                file_path.display(),
+                dest.display(),
+                original_size,
+                size
+            ));
+            return Ok(true);
+        }
+
+        drop(temp);
+        source.check()?;
+        check_cancel(cancel)?;
+        log(format!(
+            "output not smaller: {size}B >= {original_size}B * {ratio:.2}, keeping original"
+        ));
+        let needs_remux = faststart && !already_faststart(source, cancel)?;
+        if faststart && !needs_remux {
+            log(format!("already faststart: {}", file_path.display()));
+        }
+        if !needs_remux && replace_source {
+            // No content change. In particular do not rewrite the original timestamps.
+            return Ok(false);
+        }
+        let mut fallback = &self.fallback;
+        if needs_remux {
+            match remux(source, output_dir, info, cancel) {
+                Ok(remuxed) => {
+                    commit_output(remuxed, source, fallback, false, keep_original, cancel)?;
+                    log(format!(
+                        "faststart: {} -> {} (lossless remux)",
+                        file_path.display(),
+                        fallback.display()
+                    ));
+                    return Ok(true);
+                }
+                Err(FlowError::Cancelled) => return Err(FlowError::Cancelled),
+                Err(e) => {
+                    log(format!(
+                        "warning: faststart failed for {} ({e}), preserving unmodified content",
+                        file_path.display()
+                    ));
+                    fallback = &self.qtfail;
                 }
             }
-            if lines.len() > 50 {
-                lines.drain(0..lines.len() - 50);
-            }
-            (o.status.success(), lines)
         }
-        Err(_) => (false, Vec::new()),
+        source.check()?;
+        check_cancel(cancel)?;
+        if keep_original {
+            storage::copy(source, fallback, cancel)?;
+        } else {
+            storage::rename(source, fallback)?;
+        }
+        log(format!(
+            "kept original: {} -> {} ({}B)",
+            file_path.display(),
+            fallback.display(),
+            original_size
+        ));
+        Ok(true)
     }
 }
 
+// Single-file entry point for the media integration tests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn compress_mp4(
+pub fn compress_opened_mp4(
+    source: &Source,
     file_path: &Path,
     encoder: &EncoderConfig,
     dry_run: bool,
@@ -280,626 +554,205 @@ pub fn compress_mp4(
     keep_original: bool,
     file_index: u32,
     file_total: u32,
-    tx: &std::sync::mpsc::Sender<UiMessage>,
+    tx: &Sender<UiMessage>,
     cancel: &Arc<AtomicBool>,
-) -> Result<bool, crate::error::FlowError> {
-    if dry_run {
-        let final_path = if keep_original {
-            compressed_companion_path(file_path, output_dir)
-        } else if output_dir != file_path.parent().unwrap_or(Path::new(".")) {
-            crate::utils::unique_destination(output_dir, file_path, false)
-        } else {
-            file_path.to_path_buf()
+) -> Result<bool, FlowError> {
+    let info = ffprobe_video_info(&source.child_path(), cancel)?;
+    source.check()?;
+    CompressionPlan::new(
+        file_path,
+        output_dir,
+        info,
+        keep_original,
+        encoder,
+        &mut HashSet::new(),
+    )?
+    .run(
+        source, file_path, encoder, dry_run, output_dir, file_index, file_total, tx, cancel,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn staged(dir: &Path) -> Staged {
+        let mut temp = storage::temp_file(dir, ".mp4").unwrap();
+        temp.writer().write_all(b"derived output").unwrap();
+        temp
+    }
+
+    #[test]
+    fn faststart_detection_respects_top_level_and_extended_box_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.mp4");
+        let check = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            already_faststart(&Source::open(&path).unwrap(), &AtomicBool::default()).unwrap()
         };
-        let _ = tx.send(UiMessage::Log(format!(
-            "would compress: {} -> {}",
-            file_path.display(),
-            final_path.display()
-        )));
-        return Ok(true);
+        assert!(check(
+            b"\x00\x00\x00\x08ftyp\x00\x00\x00\x08moov\x00\x00\x00\x08mdat"
+        ));
+        assert!(!check(b"\x00\x00\x00\x0cfreemoov\x00\x00\x00\x08mdat"));
+        assert!(!check(b"\x00\x00\x00\x04moov"));
+        let mut extended = b"\x00\x00\x00\x01moov".to_vec();
+        extended.extend_from_slice(&16u64.to_be_bytes());
+        assert!(check(&extended));
     }
 
-    let original_stat = match fs::metadata(file_path) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = tx.send(UiMessage::Log(format!(
-                "failed: {} ({})",
-                file_path.display(),
-                e
-            )));
-            return Ok(false);
-        }
-    };
-    let original_size = original_stat.len();
-
-    use std::os::unix::fs::MetadataExt;
-    let original_dev = original_stat.dev();
-    let original_ino = original_stat.ino();
-    let atime_ns = original_stat.atime_nsec();
-    let mtime_ns = original_stat.mtime_nsec();
-
-    let info = ffprobe_video_info(file_path);
-
-    if !info.probed_ok {
-        let _ = tx.send(UiMessage::Log(format!(
-            "skipped: {} (ffprobe failed, cannot determine video info)",
-            file_path.display()
-        )));
-        return Ok(false);
+    #[test]
+    fn commit_preserves_full_timestamps_and_never_overwrites_companion() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.mp4");
+        let dst = dir.path().join("result.mp4");
+        fs::write(&src, b"original").unwrap();
+        let accessed = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        let modified = UNIX_EPOCH + Duration::new(1_690_000_000, 654_321_987);
+        fs::File::open(&src)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_accessed(accessed)
+                    .set_modified(modified),
+            )
+            .unwrap();
+        let source = Source::open(&src).unwrap();
+        let cancel = AtomicBool::new(false);
+        commit_output(staged(dir.path()), &source, &dst, false, true, &cancel).unwrap();
+        let meta = fs::metadata(&dst).unwrap();
+        assert_eq!(meta.accessed().unwrap(), accessed);
+        assert_eq!(meta.modified().unwrap(), modified);
+        fs::write(&dst, b"existing").unwrap();
+        assert!(commit_output(staged(dir.path()), &source, &dst, false, false, &cancel).is_err());
+        assert_eq!(fs::read(src).unwrap(), b"original");
+        assert_eq!(fs::read(dst).unwrap(), b"existing");
     }
 
-    // Verify file was not replaced between ffprobe and ffmpeg start
-    if let Ok(current_stat) = fs::metadata(file_path) {
-        if current_stat.dev() != original_dev
-            || current_stat.ino() != original_ino
-            || current_stat.len() != original_size
-        {
-            let _ = tx.send(UiMessage::Log(format!(
-                "skipped: {} (file changed during processing)",
-                file_path.display()
-            )));
-            return Ok(false);
-        }
-    } else {
-        let _ = tx.send(UiMessage::Log(format!(
-            "skipped: {} (file disappeared)",
-            file_path.display()
-        )));
-        return Ok(false);
+    #[test]
+    fn cancellation_or_source_change_prevents_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.mp4");
+        fs::write(&src, b"original").unwrap();
+        let source = Source::open(&src).unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            commit_output(staged(dir.path()), &source, &src, true, false, &cancel),
+            Err(FlowError::Cancelled)
+        ));
+        fs::write(&src, b"updated during encoding").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(commit_output(staged(dir.path()), &source, &src, true, false, &cancel).is_err());
+        assert_eq!(fs::read(src).unwrap(), b"updated during encoding");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    fs::create_dir_all(output_dir)
-        .map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
-
-    // Create temp file
-    let suffix = file_path.extension().unwrap_or_default().to_string_lossy();
-    let prefix = format!(
-        "{}_temp_",
-        file_path.file_stem().unwrap_or_default().to_string_lossy()
-    );
-
-    let temp_suffix = format!(".{}", suffix);
-    let temp_path = {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(&prefix).suffix(&temp_suffix);
-        builder
-            .tempfile_in(output_dir)
-            .map_err(|e| crate::error::FlowError::Other(format!("tempfile failed: {}", e)))?
-            .into_temp_path()
-    };
-
-    let mp4_faststart = match encoder {
-        EncoderConfig::Vaapi { mp4_faststart, .. } => *mp4_faststart,
-        EncoderConfig::SvtAv1 { mp4_faststart, .. } => *mp4_faststart,
-    };
-    let size_keep_ratio = match encoder {
-        EncoderConfig::Vaapi {
-            size_keep_ratio, ..
-        } => *size_keep_ratio,
-        EncoderConfig::SvtAv1 {
-            size_keep_ratio, ..
-        } => *size_keep_ratio,
-    };
-
-    let cmd = match encoder {
-        EncoderConfig::Vaapi {
-            device,
-            target_bitrate,
-            max_bitrate,
-            mp4_faststart,
-            size_keep_ratio: _,
-        } => build_compress_cmd(
-            file_path,
-            device,
-            *target_bitrate,
-            *max_bitrate,
-            &info,
-            &temp_path,
-            *mp4_faststart,
-        ),
-        EncoderConfig::SvtAv1 {
-            preset,
-            crf,
-            cpu_limit: _,
-            mp4_faststart,
-            size_keep_ratio: _,
-        } => build_compress_cmd_svt_av1(
-            file_path,
-            &info,
-            &temp_path,
-            *preset,
-            *crf,
-            *mp4_faststart,
-        ),
-    };
-    let total_us = ffmpeg_total_us(info.duration);
-
-    // CPU affinity via taskset (Linux only). When cpu_limit is None,
-    // ffmpeg is launched directly, preserving existing behavior.
-    let cpu_limit = match encoder {
-        EncoderConfig::SvtAv1 { cpu_limit, .. } => *cpu_limit,
-        EncoderConfig::Vaapi { .. } => None,
-    };
-
-    let _ = match cpu_limit {
-        Some(n) => tx.send(UiMessage::Log(format!("CPU limit: {} logical CPUs", n))),
-        None => tx.send(UiMessage::Log("CPU limit: unlimited".to_string())),
-    };
-
-    if total_us > 0 {
-        let _ = tx.send(UiMessage::FileProgress {
-            file_idx: file_index,
-            file_total,
-            ts_us: 0,
-            total_us,
-            filename: file_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-        });
-    }
-
-    let mut child = if let Some(limit) = cpu_limit {
-        // Validate that taskset is available before launching. If the user
-        // explicitly requested a CPU limit and taskset is missing, fail loudly
-        // rather than silently running unrestricted.
-        if Command::new("taskset")
-            .arg("--help")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_err()
-        {
-            return Err(crate::error::FlowError::Other(
-                "CPU limit requested, but taskset is not available".to_string(),
-            ));
-        }
-
-        Command::new("taskset")
-            .arg("-c")
-            .arg(format!("0-{}", limit - 1))
-            .arg(&cmd[0])
-            .args(&cmd[1..])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                crate::error::FlowError::Other(format!("ffmpeg spawn failed: {}", e))
-            })?
-    } else {
-        Command::new(&cmd[0])
-            .args(&cmd[1..])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                crate::error::FlowError::Other(format!("ffmpeg spawn failed: {}", e))
-            })?
-    };
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| crate::error::FlowError::Other("could not capture stdout".into()))?;
-    let stderr = child.stderr.take();
-
-    // Read stderr in background, keeping only last 50 lines
-    const STDERR_MAX_LINES: usize = 50;
-    let stderr_lines: Arc<std::sync::Mutex<Vec<String>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let stderr_lines_clone = stderr_lines.clone();
-    if let Some(stderr) = stderr {
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim().to_string();
-                if !trimmed.is_empty() {
-                    let mut buf = match stderr_lines_clone.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                    buf.push(trimmed);
-                    if buf.len() > STDERR_MAX_LINES {
-                        let excess = buf.len() - STDERR_MAX_LINES;
-                        buf.drain(0..excess);
-                    }
-                }
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, libsvtav1 and FFprobe"]
+    fn software_encode_verifies_media_and_retains_unmapped_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let encoder = |ratio| EncoderConfig::SvtAv1 {
+            preset: 8,
+            crf: 30,
+            cpu_limit: Some(1),
+            mp4_faststart: false,
+            size_keep_ratio: ratio,
+        };
+        for dual in [false, true] {
+            let src = dir
+                .path()
+                .join(if dual { "dual.mp4" } else { "single.mp4" });
+            let mut cmd = Command::new(utils::ffmpeg_bin());
+            cmd.args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=12:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=duration=4",
+                "-map",
+                "0:v:0",
+            ]);
+            if dual {
+                cmd.args(["-map", "0:v:0"]);
             }
-        });
-    }
-
-    let mut last_progress_ts: u64 = 0;
-    let reader = BufReader::new(stdout);
-
-    for line in reader.lines() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(&temp_path);
-            return Err(crate::error::FlowError::Cancelled);
-        }
-
-        let line = line.unwrap_or_default();
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if let Some(ts_str) = trimmed.strip_prefix("out_time_us=") {
-            let ts: u64 = ts_str.parse().unwrap_or(0);
-            if total_us > 0 {
-                let min_interval = (total_us / 200).max(50_000);
-                if ts - last_progress_ts >= min_interval {
-                    last_progress_ts = ts;
-                    let _ = tx.send(UiMessage::FileProgress {
-                        file_idx: file_index,
-                        file_total,
-                        ts_us: ts,
-                        total_us,
-                        filename: file_path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string(),
-                    });
-                }
-            }
-        } else if trimmed == "progress=end" && total_us > 0 {
-            let _ = tx.send(UiMessage::FileProgress {
-                file_idx: file_index,
-                file_total,
-                ts_us: total_us,
-                total_us,
-                filename: file_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            });
-        }
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| crate::error::FlowError::Other(format!("ffmpeg wait failed: {}", e)))?;
-
-    if total_us > 0 {
-        let _ = tx.send(UiMessage::FileProgress {
-            file_idx: file_index,
-            file_total,
-            ts_us: total_us,
-            total_us,
-            filename: file_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-        });
-    }
-
-    if status.success() && temp_path.exists() {
-        let temp_size = fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
-
-        if temp_size == 0 {
-            let _ = fs::remove_file(&temp_path);
-            let _ = tx.send(UiMessage::Log(format!(
-                "failed: {} (zero-size output)",
-                file_path.display()
-            )));
-            return Ok(false);
-        }
-
-        let (ok, dst_dur) = verify_duration(info.duration, &temp_path);
-        if !ok {
-            let _ = fs::remove_file(&temp_path);
-            let _ = tx.send(UiMessage::Log(format!(
-                "failed: {} (duration mismatch: src={:.3}s out={:?})",
-                file_path.display(),
-                info.duration.unwrap_or(0.0),
-                dst_dur
-            )));
-            return Ok(false);
-        }
-
-        if temp_size >= (original_size as f64 * size_keep_ratio) as u64 {
-            let _ = fs::remove_file(&temp_path);
-
-            let _ = tx.send(UiMessage::Log(format!(
-                "output not smaller: {}B >= {}B * {:.2}, keeping original",
-                temp_size, original_size, size_keep_ratio
-            )));
-
-            if !verify_same_file(file_path, original_dev, original_ino) {
-                let _ = tx.send(UiMessage::Log(format!(
-                    "failed: {} (file replaced during compression)",
-                    file_path.display()
-                )));
-                return Ok(false);
-            }
-
-            // --------------------------------------------------------
-            // "not smaller" handling. Two modes:
-            //
-            // 1) mp4_faststart == false  ->  plain copy/move of the
-            //    original, exactly like pre-faststart Flow.
-            // 2) mp4_faststart == true   ->  lossless qt-faststart
-            //    remux so the final output is still a faststart MP4.
-            //    If qt-faststart fails, fall back to a plain copy
-            //    tagged with `_qtfail` so the non-faststart file is
-            //    distinguishable from real outputs.
-            //
-            // For keep_original == false (including the in-place case,
-            // i.e. output_dir == source dir), the original is deleted
-            // once a companion/_qtfail file has been produced.
-            // --------------------------------------------------------
-
-            let src_parent = file_path.parent().unwrap_or(Path::new("."));
-            let in_place = output_dir == src_parent;
-
-            // ----- mp4_faststart == false: legacy behavior -----
-            if !mp4_faststart {
-                let final_path = if keep_original {
-                    oth_companion_path(file_path, output_dir)
-                } else if !in_place {
-                    unique_destination(output_dir, file_path, false)
+            let result = cmd
+                .args([
+                    "-map", "1:a:0", "-c:v", "libx264", "-crf", "15", "-c:a", "aac",
+                ])
+                .arg(&src)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            let original = fs::read(&src).unwrap();
+            let modified = UNIX_EPOCH + Duration::new(1_700_000_000, 789_123_456);
+            fs::File::open(&src)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            if Path::new(utils::qt_faststart_bin()).is_file() {
+                let handle = Source::open(&src).unwrap();
+                let info = ffprobe_video_info(&handle.child_path(), &cancel).unwrap();
+                let remuxed = remux(&handle, dir.path(), &info, &cancel).unwrap();
+                let dst = dir.path().join(if dual {
+                    "dual-remux.mp4"
                 } else {
-                    file_path.to_path_buf()
-                };
-
-                if keep_original {
-                    if final_path.exists() {
-                        let _ = tx.send(UiMessage::Log(format!(
-                            "skipped: {} (companion exists: {})",
-                            file_path.display(),
-                            final_path.file_name().unwrap_or_default().to_string_lossy()
-                        )));
-                        return Ok(false);
-                    }
-                    fs::copy(file_path, &final_path).map_err(|e| {
-                        crate::error::FlowError::Other(format!("copy failed: {}", e))
-                    })?;
-                } else if !in_place {
-                    crate::utils::rename_no_overwrite(file_path, &final_path).map_err(|e| {
-                        crate::error::FlowError::Other(format!("rename failed: {}", e))
-                    })?;
-                }
-
-                restore_timestamps(&final_path, atime_ns, mtime_ns);
-
-                let _ = tx.send(UiMessage::Log(format!(
-                    "kept original: {} -> {} ({}B)",
-                    file_path.display(),
-                    final_path.display(),
-                    original_size
-                )));
-                return Ok(true);
+                    "single-remux.mp4"
+                });
+                commit_output(remuxed, &handle, &dst, false, true, &cancel).unwrap();
+                let meta = fs::metadata(&dst).unwrap();
+                assert_eq!(meta.modified().unwrap(), modified);
             }
-
-            // ----- mp4_faststart == true: lossless qt-faststart remux -----
-            //
-            // `success_dst` is where the faststart remux lands on success.
-            // `fail_dst`    is where a plain copy lands on qt-faststart failure.
-            //
-            //   keep_original == true                   -> _oth / _qtfail companion
-            //   keep_original == false, !in_place       -> unique destination (renamed away from source)
-            //   keep_original == false, in_place        -> _oth / _qtfail companion next to source,
-            //                                             then delete the original `xxx.mp4`
-            let success_dst = if keep_original {
-                oth_companion_path(file_path, output_dir)
-            } else if !in_place {
-                unique_destination(output_dir, file_path, false)
+            if !dual {
+                let written = compress_opened_mp4(
+                    &Source::open(&src).unwrap(),
+                    &src,
+                    &encoder(0.0),
+                    false,
+                    dir.path(),
+                    false,
+                    1,
+                    1,
+                    &tx,
+                    &cancel,
+                )
+                .unwrap();
+                assert!(!written);
+                assert_eq!(fs::metadata(&src).unwrap().modified().unwrap(), modified);
+                assert_eq!(fs::read(&src).unwrap(), original);
+            }
+            assert!(compress_opened_mp4(
+                &Source::open(&src).unwrap(),
+                &src,
+                &encoder(0.9),
+                false,
+                &out,
+                false,
+                1,
+                1,
+                &tx,
+                &cancel
+            )
+            .unwrap());
+            let dst = if dual {
+                assert_eq!(fs::read(&src).unwrap(), original);
+                out.join("dual_av1.mp4")
             } else {
-                oth_companion_path(file_path, output_dir)
+                assert!(!src.exists());
+                out.join("single.mp4")
             };
-            let fail_dst = if keep_original {
-                qtfail_companion_path(file_path, output_dir)
-            } else if !in_place {
-                let stem = file_path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let ext = file_path
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let cand =
-                    output_dir.join(format!("{}{}.{}", stem, crate::utils::QTF_FAIL_TAG, ext));
-                if cand.exists() {
-                    unique_destination(output_dir, file_path, false)
-                } else {
-                    cand
-                }
-            } else {
-                qtfail_companion_path(file_path, output_dir)
-            };
-
-            if success_dst.exists() {
-                let _ = tx.send(UiMessage::Log(format!(
-                    "skipped: {} (companion exists: {})",
-                    file_path.display(),
-                    success_dst
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                )));
-                return Ok(false);
-            }
-
-            // Create qt-faststart temp output in output_dir.
-            let qt_prefix = format!(
-                "{}_qt_",
-                file_path.file_stem().unwrap_or_default().to_string_lossy()
-            );
-            let qt_tmp = {
-                let mut builder = tempfile::Builder::new();
-                builder.prefix(&qt_prefix).suffix(".mp4");
-                builder
-                    .tempfile_in(output_dir)
-                    .map_err(|e| crate::error::FlowError::Other(format!("tempfile failed: {}", e)))?
-                    .into_temp_path()
-            };
-
-            let (qt_ok, qt_stderr) = run_qt_faststart(file_path, &qt_tmp);
-
-            let qt_valid = qt_ok
-                && qt_tmp.exists()
-                && fs::metadata(&qt_tmp).map(|m| m.len() > 0).unwrap_or(false)
-                && ffprobe_container_ok(&qt_tmp);
-
-            if qt_valid {
-                qt_tmp.persist(&success_dst).map_err(|e| {
-                    crate::error::FlowError::Other(format!("persist failed: {}", e))
-                })?;
-                restore_timestamps(&success_dst, atime_ns, mtime_ns);
-
-                // For keep_original == false, remove the original once
-                // the faststart companion/destination is in place.
-                if !keep_original
-                    && file_path.exists()
-                    && verify_same_file(file_path, original_dev, original_ino)
-                {
-                    fs::remove_file(file_path).ok();
-                }
-
-                let _ = tx.send(UiMessage::Log(format!(
-                    "faststart: {} -> {} ({}B, lossless remux)",
-                    file_path.display(),
-                    success_dst.display(),
-                    original_size
-                )));
-                return Ok(true);
-            }
-
-            // ----- qt-faststart failed: fall back to plain copy/move -----
-            let _ = fs::remove_file(&qt_tmp);
-
-            let _ = tx.send(UiMessage::Log(format!(
-                "qtfail: {} (qt-faststart remux failed, falling back to plain copy)",
-                file_path.display()
-            )));
-            for line in qt_stderr.iter().take(10) {
-                let _ = tx.send(UiMessage::Log(line.clone()));
-            }
-
-            if fail_dst.exists() {
-                let _ = tx.send(UiMessage::Log(format!(
-                    "skipped: {} (qtfail companion exists: {})",
-                    file_path.display(),
-                    fail_dst.file_name().unwrap_or_default().to_string_lossy()
-                )));
-                return Ok(false);
-            }
-
-            if keep_original {
-                fs::copy(file_path, &fail_dst)
-                    .map_err(|e| crate::error::FlowError::Other(format!("copy failed: {}", e)))?;
-            } else {
-                crate::utils::rename_no_overwrite(file_path, &fail_dst)
-                    .map_err(|e| crate::error::FlowError::Other(format!("rename failed: {}", e)))?;
-            }
-
-            restore_timestamps(&fail_dst, atime_ns, mtime_ns);
-
-            let _ = tx.send(UiMessage::Log(format!(
-                "qtfail: {} -> {} ({}B, non-faststart)",
-                file_path.display(),
-                fail_dst.display(),
-                original_size
-            )));
-            return Ok(true);
+            assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), modified);
+            let info = ffprobe_video_info(&dst, &cancel).unwrap();
+            assert_eq!(info.video.codec_name, "av1");
+            assert!(utils::verify_duration(4.0, info.duration));
         }
-
-        // Compression succeeded and file is smaller
-        if keep_original {
-            let final_path = compressed_companion_path(file_path, output_dir);
-            if final_path.exists() {
-                let _ = fs::remove_file(&temp_path);
-                let _ = tx.send(UiMessage::Log(format!(
-                    "skipped: {} (companion exists: {})",
-                    file_path.display(),
-                    final_path.file_name().unwrap_or_default().to_string_lossy()
-                )));
-                return Ok(false);
-            }
-            temp_path
-                .persist(&final_path)
-                .map_err(|e| crate::error::FlowError::Other(format!("persist failed: {}", e)))?;
-            restore_timestamps(&final_path, atime_ns, mtime_ns);
-
-            let _ = tx.send(UiMessage::Log(format!(
-                "compressed: {} -> {} ({}B -> {}B)",
-                file_path.display(),
-                final_path.display(),
-                original_size,
-                temp_size
-            )));
-        } else if output_dir != file_path.parent().unwrap_or(Path::new(".")) {
-            let final_path = crate::utils::unique_destination(output_dir, file_path, false);
-            temp_path
-                .persist(&final_path)
-                .map_err(|e| crate::error::FlowError::Other(format!("persist failed: {}", e)))?;
-            restore_timestamps(&final_path, atime_ns, mtime_ns);
-
-            if file_path.exists() && verify_same_file(file_path, original_dev, original_ino) {
-                fs::remove_file(file_path).ok();
-            }
-
-            let _ = tx.send(UiMessage::Log(format!(
-                "compressed: {} -> {} ({}B -> {}B)",
-                file_path.display(),
-                final_path.display(),
-                original_size,
-                temp_size
-            )));
-        } else {
-            let final_path = file_path;
-
-            if !verify_same_file(file_path, original_dev, original_ino) {
-                let _ = fs::remove_file(&temp_path);
-                let _ = tx.send(UiMessage::Log(format!(
-                    "failed: {} (file replaced during compression)",
-                    file_path.display()
-                )));
-                return Ok(false);
-            }
-
-            temp_path
-                .persist(final_path)
-                .map_err(|e| crate::error::FlowError::Other(format!("persist failed: {}", e)))?;
-            restore_timestamps(final_path, atime_ns, mtime_ns);
-
-            let _ = tx.send(UiMessage::Log(format!(
-                "compressed: {} ({}B -> {}B)",
-                file_path.display(),
-                original_size,
-                temp_size
-            )));
-        }
-
-        return Ok(true);
     }
-
-    let _ = fs::remove_file(&temp_path);
-
-    if let Ok(lines) = stderr_lines.lock() {
-        if lines.is_empty() {
-            let _ = tx.send(UiMessage::Log(format!(
-                "failed: {} (exit code: {})",
-                file_path.display(),
-                status.code().map_or("N/A".into(), |c| c.to_string())
-            )));
-        } else {
-            let _ = tx.send(UiMessage::Log(format!("failed: {}", file_path.display())));
-            for line in lines.iter() {
-                let _ = tx.send(UiMessage::Log(line.clone()));
-            }
-        }
-    } else {
-        let _ = tx.send(UiMessage::Log(format!("failed: {}", file_path.display())));
-    }
-
-    Ok(false)
 }

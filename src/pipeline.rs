@@ -1,181 +1,296 @@
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{mpsc::Sender, Arc};
 
-use crate::compress::{compress_mp4, should_compress_codec, EncoderConfig};
-use crate::index::sync_blake3_index;
+use crate::compress::{reserve_fixed, CompressionPlan, EncoderConfig};
+use crate::error::FlowError;
+use crate::index::{sync_blake3_index, validate_target_for_scan};
 use crate::messages::UiMessage;
-use crate::probe::{ffprobe_duration, ffprobe_video_codec};
+use crate::probe::{ffprobe_duration, ffprobe_video_info, VideoInfo};
+use crate::process::check_cancel;
+use crate::storage::{self, Source};
 use crate::utils::{
-    self, compressed_companion_path, is_compressed_output, oth_companion_path, sorted_dirs,
-    unique_destination, VIDEO_EXTS,
+    self, compressed_companion_path, existing_output, is_compressed_output, occupied,
+    reserve_destination, sorted_dirs, Scan, VIDEO_EXTS,
 };
+
+fn log(tx: &Sender<UiMessage>, line: impl Into<String>) {
+    let _ = tx.send(UiMessage::Log(line.into()));
+}
+
+/// Individual operations return true only for successful work (or planned
+/// work in Dry Run). Skips and failures must not inflate the success count.
+/// Finish independent files, but never run the next stage on a failed batch.
+pub(crate) fn run_batch(
+    stage: &str,
+    files: Vec<PathBuf>,
+    dry_run: bool,
+    tx: &Sender<UiMessage>,
+    cancel: &AtomicBool,
+    mut process: impl FnMut(&Path, u32, u32) -> Result<bool, FlowError>,
+) -> Result<u32, FlowError> {
+    let total = u32::try_from(files.len())
+        .map_err(|_| FlowError::Other("too many files in batch".into()))?;
+    let (mut done, mut skipped, mut failed) = (0_u32, 0_u32, 0_u32);
+    let label = if dry_run { "planned" } else { "completed" };
+    let mut first_failure = None;
+    let mut cancelled = false;
+    for (i, path) in files.iter().enumerate() {
+        if check_cancel(cancel).is_err() {
+            cancelled = true;
+            break;
+        }
+        let current = i as u32 + 1;
+        match process(path, current, total) {
+            Ok(true) => done += 1,
+            Ok(false) => skipped += 1,
+            Err(FlowError::Cancelled) => {
+                cancelled = true;
+                break;
+            }
+            Err(e) => {
+                failed += 1;
+                let detail = format!("{} ({e})", path.display());
+                log(tx, format!("{stage} failed: {detail}"));
+                first_failure.get_or_insert(detail);
+            }
+        }
+        let _ = tx.send(UiMessage::Progress {
+            current,
+            total,
+            detail: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        });
+    }
+    let summary = format!("{stage}: {label}={done}, skipped={skipped}, failed={failed}");
+    if cancelled || check_cancel(cancel).is_err() {
+        log(tx, format!("{summary}, cancelled"));
+        return Err(FlowError::Cancelled);
+    }
+    if let Some(detail) = first_failure {
+        // Preserve one actionable error even if the UI has rotated its log.
+        return Err(FlowError::Other(format!(
+            "{summary}, first failure: {detail}"
+        )));
+    }
+    log(tx, summary);
+    Ok(done)
+}
+
+/// Reserve the same destinations in Dry Run and Live. Every collision keeps
+/// both files, even if their bytes match. Actual publication is no-clobber.
+struct Transfers<'a> {
+    dry_run: bool,
+    tx: &'a Sender<UiMessage>,
+    cancel: &'a AtomicBool,
+    reserved: HashSet<PathBuf>,
+}
+
+impl<'a> Transfers<'a> {
+    fn new(dry_run: bool, tx: &'a Sender<UiMessage>, cancel: &'a AtomicBool) -> Self {
+        Self {
+            dry_run,
+            tx,
+            cancel,
+            reserved: HashSet::new(),
+        }
+    }
+
+    fn move_into(&mut self, source: &Source, path: &Path, dir: &Path) -> Result<bool, FlowError> {
+        storage::validate_output(dir)?;
+        let dest = reserve_destination(dir, path, &mut self.reserved)?;
+        self.transfer(source, path, &dest, false)
+    }
+
+    fn transfer(
+        &self,
+        source: &Source,
+        path: &Path,
+        dest: &Path,
+        copy: bool,
+    ) -> Result<bool, FlowError> {
+        check_cancel(self.cancel)?;
+        source.check()?;
+        let action = if self.dry_run {
+            if copy {
+                "would copy"
+            } else {
+                "would move"
+            }
+        } else {
+            let parent = dest
+                .parent()
+                .ok_or_else(|| FlowError::Other("invalid destination".into()))?;
+            storage::ensure_dir(parent)?;
+            check_cancel(self.cancel)?;
+            if copy {
+                storage::copy(source, dest, self.cancel)?;
+                "copied"
+            } else {
+                storage::rename(source, dest)?;
+                "moved"
+            }
+        };
+        log(
+            self.tx,
+            format!("{action}: {} -> {}", path.display(), dest.display()),
+        );
+        Ok(true)
+    }
+}
 
 pub fn sort_by_extension(
     root: &Path,
     dry_run: bool,
-    tx: &std::sync::mpsc::Sender<UiMessage>,
+    tx: &Sender<UiMessage>,
     cancel: &Arc<AtomicBool>,
-) -> Result<u32, crate::error::FlowError> {
-    let files = utils::iter_files(root, false, &HashSet::new(), &HashSet::new());
-    let total = files.len() as u32;
-    let mut moved: u32 = 0;
+) -> Result<u32, FlowError> {
+    sort_excluding(root, &[], dry_run, tx, cancel).map(|(total, _)| total)
+}
 
-    for (idx, file_path) in files.iter().enumerate() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(crate::error::FlowError::Cancelled);
-        }
-
-        let ext = file_path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        let dst_dir = match ext.as_str() {
-            "mp4" => root.join(sorted_dirs::MP4),
-            "lrf" => root.join(sorted_dirs::LRF),
-            _ => root.join(sorted_dirs::OTHER),
-        };
-
-        let new_path = unique_destination(&dst_dir, file_path, !dry_run);
-
-        if dry_run {
-            let _ = tx.send(UiMessage::Log(format!(
-                "would move: {} -> {}",
-                file_path.display(),
-                new_path.display()
-            )));
-            moved += 1;
+fn sort_excluding(
+    root: &Path,
+    excluded: &[&Path],
+    dry_run: bool,
+    tx: &Sender<UiMessage>,
+    cancel: &AtomicBool,
+) -> Result<(u32, u32), FlowError> {
+    let files = utils::iter_files(root, Scan::Sort, excluded, cancel)?;
+    let mut mp4 = 0;
+    let mut moves = Transfers::new(dry_run, tx, cancel);
+    let count = run_batch("sort", files, dry_run, tx, cancel, |path, _, _| {
+        let ext = path.extension().unwrap_or_default();
+        let folder = if ext.eq_ignore_ascii_case("mp4") {
+            sorted_dirs::MP4
+        } else if ext.eq_ignore_ascii_case("lrf") {
+            sorted_dirs::LRF
         } else {
-            match utils::move_file(file_path, &dst_dir, true) {
-                Ok(p) => {
-                    let _ = tx.send(UiMessage::Log(format!(
-                        "moved: {} -> {}",
-                        file_path.display(),
-                        p.display()
-                    )));
-                    moved += 1;
-                }
-                Err(e) => {
-                    let _ = tx.send(UiMessage::Log(format!(
-                        "failed to move: {} ({})",
-                        file_path.display(),
-                        e
-                    )));
-                }
-            }
+            sorted_dirs::OTHER
+        };
+        let moved = moves.move_into(&Source::open(path)?, path, &root.join(folder))?;
+        if moved && folder == sorted_dirs::MP4 {
+            mp4 += 1;
         }
-
-        let _ = tx.send(UiMessage::Progress {
-            current: idx as u32 + 1,
-            total,
-            detail: file_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-        });
-    }
-
-    Ok(moved)
+        Ok(moved)
+    })?;
+    Ok((count, mp4))
 }
 
 pub fn filter_low_quality_videos(
     root: &Path,
     dry_run: bool,
     threshold: f64,
-    tx: &std::sync::mpsc::Sender<UiMessage>,
+    tx: &Sender<UiMessage>,
     cancel: &Arc<AtomicBool>,
-) -> Result<u32, crate::error::FlowError> {
-    let mut skip_dirs = HashSet::new();
-    skip_dirs.insert(sorted_dirs::LOW);
-    // PREVIEW clips are short previews by definition; they are not
-    // low-quality candidates and must not be mass-quarantined.
-    skip_dirs.insert(sorted_dirs::LRF);
+) -> Result<u32, FlowError> {
+    filter_excluding(root, &[], dry_run, threshold, tx, cancel)
+}
 
-    let files = utils::iter_files(root, true, &skip_dirs, &HashSet::new());
-    let dst_dir = root.join(sorted_dirs::LOW);
-    let total = files.len() as u32;
-    let mut quarantined: u32 = 0;
-
-    for (idx, file_path) in files.iter().enumerate() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(crate::error::FlowError::Cancelled);
-        }
-
-        let ext = file_path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-
-        let check = VIDEO_EXTS
+fn filter_excluding(
+    root: &Path,
+    excluded: &[&Path],
+    dry_run: bool,
+    threshold: f64,
+    tx: &Sender<UiMessage>,
+    cancel: &AtomicBool,
+) -> Result<u32, FlowError> {
+    let mut files = utils::iter_files(root, Scan::Filter, excluded, cancel)?;
+    files.retain(|path| {
+        let ext = path.extension().unwrap_or_default();
+        VIDEO_EXTS
             .iter()
-            .any(|e| format!(".{}", ext) == *e || format!(".{}", ext).eq_ignore_ascii_case(e));
-        if !check {
-            let _ = tx.send(UiMessage::Progress {
-                current: idx as u32 + 1,
-                total,
-                detail: file_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            });
-            continue;
+            .any(|e| ext.eq_ignore_ascii_case(e.trim_start_matches('.')))
+    });
+    let mut moves = Transfers::new(dry_run, tx, cancel);
+    let dir = root.join(sorted_dirs::LOW);
+    run_batch("filter", files, dry_run, tx, cancel, |path, _, _| {
+        let source = Source::open(path)?;
+        let duration = ffprobe_duration(&source.child_path(), cancel)?;
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(FlowError::Other("invalid video duration".into()));
         }
-
-        let duration = ffprobe_duration(file_path);
-
-        if let Some(d) = duration {
-            if d <= threshold {
-                let new_path = unique_destination(&dst_dir, file_path, !dry_run);
-                let reason = format!("duration={:.3}s", d);
-
-                if dry_run {
-                    let _ = tx.send(UiMessage::Log(format!(
-                        "would quarantine: {} -> {} ({})",
-                        file_path.display(),
-                        new_path.display(),
-                        reason
-                    )));
-                } else {
-                    match utils::move_file(file_path, &dst_dir, true) {
-                        Ok(p) => {
-                            let _ = tx.send(UiMessage::Log(format!(
-                                "quarantined: {} -> {} ({})",
-                                file_path.display(),
-                                p.display(),
-                                reason
-                            )));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiMessage::Log(format!(
-                                "failed to quarantine: {} ({})",
-                                file_path.display(),
-                                e
-                            )));
-                        }
-                    }
-                }
-                quarantined += 1;
-            }
+        if duration > threshold {
+            return Ok(false);
         }
+        log(
+            tx,
+            format!("short video ({duration:.3}s): {}", path.display()),
+        );
+        moves.move_into(&source, path, &dir)
+    })
+}
 
-        let _ = tx.send(UiMessage::Progress {
-            current: idx as u32 + 1,
-            total,
-            detail: file_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-        });
+enum CompressionAction {
+    Skip(String),
+    Transfer(PathBuf),
+    Encode(Box<CompressionPlan>),
+}
+
+fn inspect_input(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<(std::fs::Metadata, Option<VideoInfo>), FlowError> {
+    let source = Source::open(path)?;
+    if source.metadata().len() == 0 {
+        return Err(FlowError::Other("empty input file".into()));
+    }
+    // Tagged files are already processed. Only the general mode transfers
+    // them as-is; a codec-specific job must never relocate them.
+    let info = if is_compressed_output(path) {
+        None
+    } else {
+        Some(ffprobe_video_info(&source.child_path(), cancel)?)
+    };
+    source.check()?;
+    Ok((source.metadata().clone(), info))
+}
+
+fn plan_compression(
+    path: &Path,
+    output_dir: &Path,
+    info: Option<VideoInfo>,
+    encoder: &EncoderConfig,
+    keep_original: bool,
+    codec_mode: &str,
+    reserved: &mut HashSet<PathBuf>,
+) -> Result<CompressionAction, FlowError> {
+    use CompressionAction::*;
+    let tagged = info.is_none();
+    if let Some(info) = info {
+        let codec = info.video.codec_name.as_str();
+        if codec_mode == "hevc_only" && !matches!(codec, "hevc" | "h265") {
+            return Ok(Skip(format!("codec={codec}")));
+        }
+        if codec != "av1" {
+            let plan =
+                CompressionPlan::new(path, output_dir, info, keep_original, encoder, reserved)?;
+            return Ok(Encode(Box::new(plan)));
+        }
+    } else if codec_mode == "hevc_only" {
+        return Ok(Skip("already tagged".into()));
     }
 
-    Ok(quarantined)
+    if path.parent() == Some(output_dir) && (tagged || !keep_original) {
+        return Ok(Skip("already at destination".into()));
+    }
+    let dest = if tagged {
+        output_dir.join(path.file_name().unwrap_or_default())
+    } else {
+        compressed_companion_path(path, output_dir)
+    };
+    if existing_output(&dest)? {
+        if !tagged && !keep_original {
+            return Ok(Transfer(reserve_destination(output_dir, path, reserved)?));
+        }
+        reserve_fixed(&dest, reserved)?;
+        return Ok(Skip(format!("destination exists: {}", dest.display())));
+    }
+    reserve_fixed(&dest, reserved)?;
+    Ok(Transfer(dest))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,404 +301,68 @@ pub fn compress_all_mp4(
     dry_run: bool,
     keep_original: bool,
     codec_mode: &str,
-    tx: &std::sync::mpsc::Sender<UiMessage>,
+    tx: &Sender<UiMessage>,
     cancel: &Arc<AtomicBool>,
-) -> Result<u32, crate::error::FlowError> {
-    if !source_dir.exists() {
-        let _ = tx.send(UiMessage::Log(format!(
-            "missing folder: {}",
-            source_dir.display()
+) -> Result<u32, FlowError> {
+    check_cancel(cancel)?;
+    storage::validate_output(output_dir)?;
+    let files = utils::iter_files(source_dir, Scan::Compress, &[output_dir], cancel)?;
+    if !matches!(codec_mode, "hevc_only" | "non_av1") {
+        return Err(FlowError::Other(format!(
+            "unknown codec mode: {codec_mode}"
         )));
-        return Ok(0);
     }
-
-    // ------------------------------------------------------------
-    // Scan source directory
-    // ------------------------------------------------------------
-    let mut files = Vec::new();
-
-    for entry in walkdir::WalkDir::new(source_dir).sort_by_file_name() {
-        let Ok(entry) = entry else {
-            continue;
-        };
-
-        let path = entry.path();
-
-        if !path.is_file() {
-            continue;
+    let mut transfers = Transfers::new(dry_run, tx, cancel);
+    // Preflight the actual destination names, not just the input basenames.
+    // Keep the probe results but release descriptors between files. Verify
+    // the reopened input still matches the probe before doing any work.
+    let mut jobs = Vec::with_capacity(files.len());
+    for path in &files {
+        check_cancel(cancel)?;
+        match inspect_input(path, cancel) {
+            Ok((metadata, info)) => {
+                let action = plan_compression(
+                    path,
+                    output_dir,
+                    info,
+                    encoder,
+                    keep_original,
+                    codec_mode,
+                    &mut transfers.reserved,
+                )?;
+                jobs.push(Ok((metadata, action)));
+            }
+            Err(FlowError::Cancelled) => return Err(FlowError::Cancelled),
+            Err(e) => jobs.push(Err(e)),
         }
-
-        let ext = path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-
-        if ext != "mp4" {
-            continue;
-        }
-
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-
-        // Skip temporary encoding files
-        if stem.contains("_temp_") {
-            continue;
-        }
-
-        // Skip LOW_QUALITY directory
-        if path
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy() == sorted_dirs::LOW)
-        {
-            continue;
-        }
-
-        // IMPORTANT:
-        // Do NOT skip _av1 / _oth files here.
-        // They are handled below and copied directly to output_dir.
-        files.push(path.to_path_buf());
     }
-
-    let total = files.len() as u32;
-    let mut count: u32 = 0;
-
-    // ------------------------------------------------------------
-    // Process files
-    // ------------------------------------------------------------
-    for (idx, file_path) in files.iter().enumerate() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(crate::error::FlowError::Cancelled);
-        }
-
-        // --------------------------------------------------------
-        // Already processed files:
-        //
-        // xxx_av1.mp4
-        // xxx_oth.mp4
-        //
-        // Do not probe or encode them.
-        // Copy directly to destination.
-        // --------------------------------------------------------
-        if is_compressed_output(file_path) {
-            let src_parent = file_path.parent().unwrap_or(Path::new("."));
-
-            // Source and destination are already the same directory.
-            if output_dir == src_parent {
-                let _ = tx.send(UiMessage::Log(format!(
-                    "already at destination: {}",
-                    file_path.display()
-                )));
-            } else {
-                fs::create_dir_all(output_dir)
-                    .map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
-
-                let dst = output_dir.join(file_path.file_name().unwrap_or_default());
-
-                // Never overwrite an existing tagged file.
-                if dst.exists() {
-                    let _ = tx.send(UiMessage::Log(format!(
-                        "skipped copy: {} (destination exists: {})",
-                        file_path.display(),
-                        dst.display()
-                    )));
-                } else if dry_run {
-                    count += 1;
-
-                    let _ = tx.send(UiMessage::Log(format!(
-                        "would {} tagged file: {} -> {}",
-                        if keep_original { "copy" } else { "move" },
-                        file_path.display(),
-                        dst.display()
-                    )));
-                } else if keep_original {
-                    match fs::copy(file_path, &dst) {
-                        Ok(_) => {
-                            count += 1;
-
-                            let _ = tx.send(UiMessage::Log(format!(
-                                "copied tagged file: {} -> {}",
-                                file_path.display(),
-                                dst.display()
-                            )));
-                        }
-
-                        Err(e) => {
-                            let _ = tx.send(UiMessage::Log(format!(
-                                "failed to copy tagged file: {} -> {} ({})",
-                                file_path.display(),
-                                dst.display(),
-                                e
-                            )));
-                        }
-                    }
-                } else {
-                    // keep_original=false: move instead of copy, aligned with
-                    // untagged already-av1 files, so no source is left behind.
-                    match utils::rename_no_overwrite(file_path, &dst) {
-                        Ok(()) => {
-                            count += 1;
-
-                            let _ = tx.send(UiMessage::Log(format!(
-                                "moved tagged file: {} -> {}",
-                                file_path.display(),
-                                dst.display()
-                            )));
-                        }
-
-                        Err(e) => {
-                            let _ = tx.send(UiMessage::Log(format!(
-                                "failed to move tagged file: {} -> {} ({})",
-                                file_path.display(),
-                                dst.display(),
-                                e
-                            )));
-                        }
-                    }
+    let mut jobs = jobs.into_iter();
+    run_batch(
+        "compress",
+        files,
+        dry_run,
+        tx,
+        cancel,
+        |path, current, total| {
+            let (before, action) = jobs.next().expect("one plan per input")?;
+            let source = Source::open(path)?;
+            if !storage::current(&before, source.metadata()) {
+                return Err(FlowError::Other("input changed since inspection".into()));
+            }
+            match action {
+                CompressionAction::Skip(reason) => {
+                    log(tx, format!("skipped: {} ({reason})", path.display()));
+                    Ok(false)
                 }
-            }
-
-            let _ = tx.send(UiMessage::Progress {
-                current: idx as u32 + 1,
-                total,
-                detail: file_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            });
-
-            continue;
-        }
-
-        // --------------------------------------------------------
-        // Normal MP4:
-        // detect codec and decide whether it needs compression.
-        // --------------------------------------------------------
-        let codec = ffprobe_video_codec(file_path);
-
-        let (should_run, reason) = should_compress_codec(codec.as_deref(), codec_mode);
-
-        // --------------------------------------------------------
-        // Codec does not require compression
-        // --------------------------------------------------------
-        if !should_run {
-            // Already AV1, but filename does not yet contain _av1.
-            if reason == "already av1" {
-                if keep_original {
-                    let dst = compressed_companion_path(file_path, output_dir);
-
-                    if dst.exists() {
-                        let _ = tx.send(UiMessage::Log(format!(
-                            "skipped: {} (companion exists: {})",
-                            file_path.display(),
-                            dst.file_name().unwrap_or_default().to_string_lossy()
-                        )));
-                    } else if dry_run {
-                        let _ = tx.send(UiMessage::Log(format!(
-                            "would copy (already av1): {} -> {}",
-                            file_path.display(),
-                            dst.display()
-                        )));
-                    } else {
-                        fs::create_dir_all(dst.parent().unwrap_or(output_dir)).ok();
-
-                        if let Err(e) = fs::copy(file_path, &dst) {
-                            let _ = tx.send(UiMessage::Log(format!(
-                                "failed to copy (already av1): {} -> {} ({})",
-                                file_path.display(),
-                                dst.display(),
-                                e
-                            )));
-                        } else {
-                            let _ = tx.send(UiMessage::Log(format!(
-                                "copied (already av1): {} -> {}",
-                                file_path.display(),
-                                dst.display()
-                            )));
-                        }
-                    }
-                } else if output_dir != file_path.parent().unwrap_or(Path::new(".")) {
-                    let dst = compressed_companion_path(file_path, output_dir);
-
-                    if dry_run {
-                        let _ = tx.send(UiMessage::Log(format!(
-                            "would move (already av1): {} -> {}",
-                            file_path.display(),
-                            dst.display()
-                        )));
-                    } else {
-                        fs::create_dir_all(dst.parent().unwrap_or(output_dir)).ok();
-
-                        let new_path = if dst.exists() {
-                            unique_destination(output_dir, file_path, false)
-                        } else {
-                            dst
-                        };
-
-                        if let Err(e) = utils::rename_no_overwrite(file_path, &new_path) {
-                            let _ = tx.send(UiMessage::Log(format!(
-                                "failed to move (already av1): {} -> {} ({})",
-                                file_path.display(),
-                                new_path.display(),
-                                e
-                            )));
-                        } else {
-                            let _ = tx.send(UiMessage::Log(format!(
-                                "moved (already av1): {} -> {}",
-                                file_path.display(),
-                                new_path.display()
-                            )));
-                        }
-                    }
-                } else {
-                    let _ = tx.send(UiMessage::Log(format!(
-                        "skipped: {} (already av1, in-place)",
-                        file_path.display()
-                    )));
-
-                    let _ = tx.send(UiMessage::Progress {
-                        current: idx as u32 + 1,
-                        total,
-                        detail: file_path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string(),
-                    });
-
-                    continue;
+                CompressionAction::Transfer(dest) => {
+                    transfers.transfer(&source, path, &dest, keep_original)
                 }
-
-                count += 1;
-
-                let _ = tx.send(UiMessage::Progress {
-                    current: idx as u32 + 1,
-                    total,
-                    detail: file_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string(),
-                });
-
-                continue;
+                CompressionAction::Encode(plan) => plan.run(
+                    &source, path, encoder, dry_run, output_dir, current, total, tx, cancel,
+                ),
             }
-
-            // Other codec skip reason
-            let _ = tx.send(UiMessage::Log(format!(
-                "skipped: {} ({})",
-                file_path.display(),
-                if reason.is_empty() {
-                    "no match"
-                } else {
-                    &reason
-                }
-            )));
-
-            let _ = tx.send(UiMessage::Progress {
-                current: idx as u32 + 1,
-                total,
-                detail: file_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            });
-
-            continue;
-        }
-
-        // --------------------------------------------------------
-        // If keeping originals, check whether a companion output
-        // already exists.
-        // --------------------------------------------------------
-        if keep_original {
-            let companion = compressed_companion_path(file_path, output_dir);
-
-            if companion.exists() {
-                let _ = tx.send(UiMessage::Log(format!(
-                    "skipped: {} (companion exists: {})",
-                    file_path.display(),
-                    companion.file_name().unwrap_or_default().to_string_lossy()
-                )));
-
-                let _ = tx.send(UiMessage::Progress {
-                    current: idx as u32 + 1,
-                    total,
-                    detail: file_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string(),
-                });
-
-                continue;
-            }
-
-            let oth = oth_companion_path(file_path, output_dir);
-
-            if oth.exists() {
-                let _ = tx.send(UiMessage::Log(format!(
-                    "skipped: {} (companion exists: {})",
-                    file_path.display(),
-                    oth.file_name().unwrap_or_default().to_string_lossy()
-                )));
-
-                let _ = tx.send(UiMessage::Progress {
-                    current: idx as u32 + 1,
-                    total,
-                    detail: file_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string(),
-                });
-
-                continue;
-            }
-        }
-
-        // --------------------------------------------------------
-        // Compress normal MP4
-        // --------------------------------------------------------
-        match compress_mp4(
-            file_path,
-            encoder,
-            dry_run,
-            output_dir,
-            keep_original,
-            idx as u32 + 1,
-            total,
-            tx,
-            cancel,
-        ) {
-            Ok(true) => {
-                count += 1;
-            }
-
-            Ok(false) => {}
-
-            Err(e) => {
-                let _ = tx.send(UiMessage::Log(format!(
-                    "compress error: {} ({})",
-                    file_path.display(),
-                    e
-                )));
-            }
-        }
-
-        let _ = tx.send(UiMessage::Progress {
-            current: idx as u32 + 1,
-            total,
-            detail: file_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-        });
-    }
-
-    Ok(count)
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -597,84 +376,479 @@ pub fn full_pipeline(
     compress_output: Option<&Path>,
     index_scan_root: Option<&Path>,
     index_path: Option<PathBuf>,
-    tx: &std::sync::mpsc::Sender<UiMessage>,
+    tx: &Sender<UiMessage>,
     cancel: &Arc<AtomicBool>,
-) -> Result<(), crate::error::FlowError> {
+) -> Result<(), FlowError> {
+    check_cancel(cancel)?;
     let mp4_dir = root.join(sorted_dirs::MP4);
     let src_dir = compress_source.unwrap_or(&mp4_dir);
     let out_dir = compress_output.unwrap_or(src_dir);
-
-    let _ = tx.send(UiMessage::Log("step 1: sort by extension".into()));
-    let sorted_total = sort_by_extension(root, dry_run, tx, cancel)?;
-    let _ = tx.send(UiMessage::Log(format!(
-        "=== sorted {} files ===",
-        sorted_total
-    )));
-
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(crate::error::FlowError::Cancelled);
+    let scan = index_scan_root.unwrap_or(root);
+    // Validate explicitly configured paths before the first file is moved.
+    // The default source and destination may be created by earlier stages.
+    storage::validate_output(&mp4_dir)?;
+    storage::validate_output(out_dir)?;
+    if src_dir != mp4_dir {
+        storage::validate_dir(src_dir)?;
     }
-
-    let _ = tx.send(UiMessage::Log(
-        "step 2: filter low-quality videos in MP4 folder".into(),
-    ));
-    let quarantined_total = filter_low_quality_videos(&mp4_dir, dry_run, 3.0, tx, cancel)?;
-    let _ = tx.send(UiMessage::Log(format!(
-        "=== quarantined {} files ===",
-        quarantined_total
-    )));
-
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(crate::error::FlowError::Cancelled);
+    if scan != out_dir && scan != mp4_dir {
+        storage::validate_dir(scan)?;
     }
+    let mut excluded = vec![src_dir, out_dir, scan];
+    if let Some(p) = index_path.as_deref() {
+        validate_target_for_scan(p, scan, cancel)?;
+        excluded.push(p);
+    }
+    log(tx, "step 1: sort by extension");
+    let (sorted, new_mp4) = sort_excluding(root, &excluded, dry_run, tx, cancel)?;
+    check_cancel(cancel)?;
 
-    let _ = tx.send(UiMessage::Log(format!(
-        "step 3: compress mp4 (keep_original={})",
-        keep_original
-    )));
-    let compressed_total = compress_all_mp4(
-        src_dir,
-        out_dir,
-        encoder,
-        dry_run,
-        keep_original,
-        codec_mode,
+    log(tx, "step 2: filter low-quality videos in MP4 folder");
+    // The real files in a preview still occupy their original locations.
+    // Don't pretend we probed or encoded paths that only exist in the plan.
+    let awaiting_sort = dry_run && new_mp4 > 0;
+    if awaiting_sort {
+        log(
+            tx,
+            "filter of newly sorted MP4 files deferred until the planned moves complete",
+        );
+    }
+    let filtered = if occupied(&mp4_dir)? {
+        filter_excluding(&mp4_dir, &[out_dir], dry_run, 3.0, tx, cancel)?
+    } else {
+        log(tx, "no existing MP4 folder to filter");
+        0
+    };
+    check_cancel(cancel)?;
+
+    log(
         tx,
-        cancel,
-    )?;
-    let _ = tx.send(UiMessage::Log(format!(
-        "=== compressed {} files ===",
-        compressed_total
-    )));
+        format!("step 3: compress mp4 (keep_original={keep_original})"),
+    );
+    let overlaps_mp4 = src_dir.starts_with(&mp4_dir) || mp4_dir.starts_with(src_dir);
+    let deferred = dry_run && overlaps_mp4 && (awaiting_sort || filtered > 0);
+    let processed = if deferred {
+        log(
+            tx,
+            format!(
+                "compression deferred until sorting and filtering complete: {} -> {}",
+                src_dir.display(),
+                out_dir.display()
+            ),
+        );
+        None
+    } else if occupied(src_dir)? {
+        Some(compress_all_mp4(
+            src_dir,
+            out_dir,
+            encoder,
+            dry_run,
+            keep_original,
+            codec_mode,
+            tx,
+            cancel,
+        )?)
+    } else {
+        log(tx, "no MP4 source files to compress");
+        Some(0)
+    };
+    check_cancel(cancel)?;
 
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(crate::error::FlowError::Cancelled);
-    }
-
-    let scan_desc = index_scan_root
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| root.display().to_string());
-    let _ = tx.send(UiMessage::Log(format!(
-        "step 4: sync blake3 index on {}",
-        scan_desc
-    )));
-    let indexed_total = sync_blake3_index(
-        root,
-        dry_run,
-        index_path,
-        index_scan_root.map(|p| p.to_path_buf()),
+    log(
         tx,
-        cancel,
-    )?;
-    let _ = tx.send(UiMessage::Log(format!(
-        "=== indexed {} entries ===",
-        indexed_total
-    )));
-
-    let _ = tx.send(UiMessage::Log(format!(
-        "=== pipeline summary: sorted={} quarantined={} compressed={} indexed={} ===",
-        sorted_total, quarantined_total, compressed_total, indexed_total
-    )));
-
+        format!("step 4: sync blake3 index on {}", scan.display()),
+    );
+    let indexed = if dry_run && (sorted > 0 || filtered > 0 || processed != Some(0)) {
+        log(
+            tx,
+            "index of the resulting tree deferred until the planned operations complete",
+        );
+        None
+    } else if occupied(scan)? {
+        Some(sync_blake3_index(
+            root,
+            dry_run,
+            index_path,
+            index_scan_root.map(Path::to_path_buf),
+            tx,
+            cancel,
+        )?)
+    } else {
+        log(tx, "no output directory produced, skipping index");
+        Some(0)
+    };
+    check_cancel(cancel)?;
+    let label = if dry_run { "plan" } else { "summary" };
+    let filtered = if awaiting_sort {
+        format!("{filtered} (+{new_mp4} pending inspection)")
+    } else {
+        filtered.to_string()
+    };
+    let processed = processed.map_or_else(|| "deferred".into(), |n| n.to_string());
+    let indexed = indexed.map_or_else(|| "deferred".into(), |n| n.to_string());
+    log(tx, format!("pipeline {label}: sorted={sorted} quarantined={filtered} processed={processed} indexed={indexed}"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::{fs, os::unix::fs::symlink, sync::mpsc};
+
+    fn directory() -> tempfile::TempDir {
+        tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()
+    }
+
+    fn encoder() -> EncoderConfig {
+        EncoderConfig::SvtAv1 {
+            preset: 8,
+            crf: 30,
+            cpu_limit: None,
+            mp4_faststart: false,
+            size_keep_ratio: 0.9,
+        }
+    }
+
+    #[test]
+    fn sort_reserves_colliding_names_and_preserves_all_copies() {
+        let dir = directory();
+        let root = dir.path();
+        for sub in ["MP4", "A", "B", "MP4_C", "MP4_tiny", ".flow-recovery"] {
+            fs::create_dir(root.join(sub)).unwrap();
+            fs::write(root.join(sub).join("same.mp4"), b"copy").unwrap();
+        }
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert_eq!(sort_by_extension(root, true, &tx, &cancel).unwrap(), 2);
+        let plan: Vec<_> = rx
+            .try_iter()
+            .filter_map(|msg| match msg {
+                UiMessage::Log(s) if s.starts_with("would move:") => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plan.len(), 2);
+        for n in [1, 2] {
+            let name = format!("same__{n}.mp4");
+            assert!(plan[n - 1].ends_with(&name));
+            assert!(!root.join("MP4").join(name).exists());
+        }
+        assert_eq!(sort_by_extension(root, false, &tx, &cancel).unwrap(), 2);
+        assert_eq!(sort_by_extension(root, false, &tx, &cancel).unwrap(), 0);
+        for name in [
+            "MP4/same.mp4",
+            "MP4/same__1.mp4",
+            "MP4/same__2.mp4",
+            "MP4_C/same.mp4",
+            "MP4_tiny/same.mp4",
+            ".flow-recovery/same.mp4",
+        ] {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"copy");
+        }
+    }
+
+    #[test]
+    fn sort_refuses_linked_destination_and_reports_partial_failure() {
+        let dir = directory();
+        let root = dir.path();
+        let outside = directory();
+        symlink(outside.path(), root.join("MP4")).unwrap();
+        fs::write(root.join("original.mp4"), b"original").unwrap();
+        fs::write(root.join("subtitle.srt"), b"subtitle").unwrap();
+        let (tx, _) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = sort_by_extension(root, false, &tx, &cancel).unwrap_err();
+        assert!(result
+            .to_string()
+            .contains("completed=1, skipped=0, failed=1"));
+        assert!(root.join("original.mp4").is_file());
+        assert!(!outside.path().join("original.mp4").exists());
+        assert!(root.join("OTHER/subtitle.srt").is_file());
+    }
+
+    #[test]
+    fn tagged_dry_run_never_creates_output_and_retries_skip_existing() {
+        let dir = directory();
+        let root = dir.path();
+        let out = root.join("custom");
+        fs::write(root.join("x_av1.mp4"), b"x").unwrap();
+        let (tx, _) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run =
+            |dry| compress_all_mp4(root, &out, &encoder(), dry, true, "non_av1", &tx, &cancel);
+        assert_eq!(run(true).unwrap(), 1);
+        assert!(!out.exists());
+        assert_eq!(run(false).unwrap(), 1);
+        assert_eq!(fs::read(out.join("x_av1.mp4")).unwrap(), b"x");
+        fs::write(out.join("other.mp4"), b"not media, must not be probed").unwrap();
+        assert_eq!(run(false).unwrap(), 0);
+        assert!(root.join("x_av1.mp4").exists());
+    }
+
+    #[test]
+    fn duplicate_companions_stop_before_a_partial_batch() {
+        let dir = directory();
+        let root = dir.path();
+        for sub in ["A", "B"] {
+            fs::create_dir(root.join(sub)).unwrap();
+            fs::write(root.join(sub).join("clip_av1.mp4"), sub).unwrap();
+        }
+        let out = root.join("output");
+        let (tx, _) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        for dry in [true, false] {
+            let result =
+                compress_all_mp4(root, &out, &encoder(), dry, false, "non_av1", &tx, &cancel);
+            assert!(result.is_err());
+        }
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn hevc_only_never_transfers_tagged_inputs() {
+        let dir = directory();
+        let root = dir.path();
+        let out = root.join("out");
+        for name in ["clip_av1.mp4", "clip_oth.mp4", "clip_qtfail.mp4"] {
+            fs::write(root.join(name), b"unchanged").unwrap();
+        }
+        for dry in [true, false] {
+            let result = compress_all_mp4(
+                root,
+                &out,
+                &encoder(),
+                dry,
+                false,
+                "hevc_only",
+                &mpsc::channel().0,
+                &Arc::default(),
+            );
+            assert_eq!(result.unwrap(), 0);
+        }
+        assert!(!out.exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    }
+
+    fn sample(path: &Path, args: &[&str]) {
+        let output = std::process::Command::new(utils::ffmpeg_bin())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=8:duration=1",
+            ])
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and FFprobe"]
+    fn conflicting_effective_outputs_stop_before_encoding() {
+        let dir = directory();
+        let root = dir.path();
+        let out = root.join("out");
+        let run = |dry| {
+            compress_all_mp4(
+                root,
+                &out,
+                &encoder(),
+                dry,
+                false,
+                "non_av1",
+                &mpsc::channel().0,
+                &Arc::default(),
+            )
+        };
+        for sub in ["A", "B"] {
+            fs::create_dir(root.join(sub)).unwrap();
+            sample(
+                &root.join(sub).join("clip.mp4"),
+                &["-map", "0:v:0", "-map", "0:v:0", "-c:v", "libx264"],
+            );
+        }
+        // Both files force retention despite Keep Originals being off.
+        for dry in [true, false] {
+            assert!(run(dry).unwrap_err().to_string().contains("clip_av1.mp4"));
+            assert!(!out.exists());
+        }
+        // A tagged transfer may also collide with another input's companion.
+        fs::rename(root.join("B/clip.mp4"), root.join("B/clip_oth.mp4")).unwrap();
+        for dry in [true, false] {
+            assert!(run(dry).unwrap_err().to_string().contains("clip_oth.mp4"));
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libsvtav1 and FFprobe"]
+    fn hevc_only_leaves_untagged_av1_in_place() {
+        let dir = directory();
+        let root = dir.path();
+        let src = root.join("source.mp4");
+        let out = root.join("out");
+        sample(&src, &["-c:v", "libsvtav1", "-preset", "12"]);
+        let before = fs::read(&src).unwrap();
+        for dry in [true, false] {
+            let count = compress_all_mp4(
+                root,
+                &out,
+                &encoder(),
+                dry,
+                false,
+                "hevc_only",
+                &mpsc::channel().0,
+                &Arc::default(),
+            )
+            .unwrap();
+            assert_eq!(count, 0);
+            assert_eq!(fs::read(&src).unwrap(), before);
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, libsvtav1 and FFprobe"]
+    fn faststart_fallback_and_legacy_qtfail_are_idempotent() {
+        let dir = directory();
+        let root = dir.path();
+        let src = root.join("clip.mp4");
+        let out = root.join("out");
+        sample(&src, &["-c:v", "libx264", "-movflags", "+faststart"]);
+        let before = fs::read(&src).unwrap();
+        let cfg = EncoderConfig::SvtAv1 {
+            preset: 12,
+            crf: 30,
+            cpu_limit: Some(1),
+            mp4_faststart: true,
+            size_keep_ratio: 0.0,
+        };
+        let run = |dry| {
+            compress_all_mp4(
+                root,
+                &out,
+                &cfg,
+                dry,
+                true,
+                "non_av1",
+                &mpsc::channel().0,
+                &Arc::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(run(false), 1);
+        let kept = out.join("clip_oth.mp4");
+        let old = out.join("clip_qtfail.mp4");
+        assert_eq!(fs::read(&kept).unwrap(), before);
+        assert!(!old.exists());
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 0);
+        fs::rename(kept, &old).unwrap();
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 0);
+        assert_eq!(fs::read(old).unwrap(), before);
+        assert_eq!(fs::read(src).unwrap(), before);
+        assert_eq!(fs::read_dir(out).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn first_pipeline_plan_defers_missing_outputs_and_excludes_custom_output() {
+        let dir = directory();
+        let root = dir.path();
+        let out = root.join("deliverables");
+        fs::write(root.join("new.mp4"), b"new").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let plan = || {
+            full_pipeline(
+                root,
+                &encoder(),
+                true,
+                true,
+                "non_av1",
+                None,
+                Some(&out),
+                Some(&out),
+                Some(out.join("deliverables.b3")),
+                &tx,
+                &cancel,
+            )
+        };
+        plan().unwrap();
+        assert!(!out.exists());
+        assert!(!root.join("MP4").exists());
+        assert!(rx
+            .try_iter()
+            .any(|m| matches!(m,UiMessage::Log(msg) if msg.contains("indexed=deferred"))));
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("old.mp4"), b"old").unwrap();
+        plan().unwrap();
+        assert!(!rx
+            .try_iter()
+            .any(|m| matches!(m,UiMessage::Log(msg) if msg.contains("old.mp4"))));
+    }
+
+    #[test]
+    fn invalid_index_prevents_any_pipeline_moves() {
+        let dir = directory();
+        let root = dir.path();
+        fs::write(root.join("new.mp4"), b"new").unwrap();
+        let notes = root.join("notes.txt");
+        fs::write(&notes, b"business records").unwrap();
+        let (tx, _) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = full_pipeline(
+            root,
+            &encoder(),
+            false,
+            true,
+            "non_av1",
+            None,
+            None,
+            None,
+            Some(notes.clone()),
+            &tx,
+            &cancel,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(notes).unwrap(), b"business records");
+        assert!(root.join("new.mp4").is_file());
+        assert!(!root.join("MP4").exists());
+    }
+
+    #[test]
+    fn cancellation_during_last_file_is_never_a_success() {
+        let (tx, _) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let result = run_batch(
+            "test",
+            vec!["file".into()],
+            false,
+            &tx,
+            &cancel,
+            |_, _, _| Err(FlowError::Cancelled),
+        );
+        assert!(matches!(result, Err(FlowError::Cancelled)));
+        let result = run_batch(
+            "test",
+            vec!["file".into()],
+            false,
+            &tx,
+            &cancel,
+            |_, _, _| {
+                cancel.store(true, Ordering::Relaxed);
+                Ok(false)
+            },
+        );
+        assert!(matches!(result, Err(FlowError::Cancelled)));
+    }
 }
