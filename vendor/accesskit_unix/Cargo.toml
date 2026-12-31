@@ -1,0 +1,36 @@
+# Adapted for Flow and zbus 6. See vendor/README.md.
+[package]
+name = "accesskit_unix"
+version = "0.21.1"
+authors = ["The AccessKit contributors"]
+license = "MIT OR Apache-2.0"
+description = "AccessKit UI accessibility infrastructure: Linux adapter"
+categories = ["gui"]
+keywords = ["gui", "ui", "accessibility"]
+repository = "https://github.com/AccessKit/accesskit"
+readme = "README.md"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[features]
+default = ["async-io"]
+async-io = ["dep:async-channel", "dep:futures-lite", "dep:futures-util"]
+tokio = ["dep:tokio", "dep:tokio-stream"]
+
+[dependencies]
+accesskit = "0.24.0"
+accesskit_atspi_common = { path = "../accesskit_atspi_common" }
+atspi = { git = "https://github.com/odilia-app/atspi", rev = "b2204b720ce69fb1ee826fe803f95d9e1304531e", default-features = false, features = ["proxies"] }
+futures-lite = { version = "2.3", optional = true }
+serde = "1.0"
+zbus = { version = "6.11.1", default-features = false, features = ["default-rt", "proxy", "service"] }
+
+async-channel = { version = "2.1.1", optional = true }
+futures-util = { version = "0.3.27", optional = true }
+
+tokio-stream = { version = "0.1.14", optional = true }
+[dependencies.tokio]
+version = "1.32.0"
+optional = true
+features = ["macros", "net", "rt", "sync", "time"]

@@ -30,3 +30,7 @@ opt-level = "z"
 lto = true
 strip = true
 panic = "abort"
+
+# Temporary Linux adapter port until AccessKit supports zbus 6.
+[patch.crates-io]
+accesskit_unix = { path = "vendor/accesskit_unix" }

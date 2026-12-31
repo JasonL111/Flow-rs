@@ -35,20 +35,22 @@ Wayland client-side window titles use Crossfont with Fontconfig and FreeType. In
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential git libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+sudo apt install -y build-essential git libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libxkbcommon-x11-0 \
   libgl-dev libclang-dev pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core ffmpeg
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install -y gcc git libXi-devel libXcursor-devel libXrandr-devel libXinerama-devel \
+sudo dnf install -y gcc git libXi-devel libXcursor-devel libXrandr-devel libXinerama-devel libxkbcommon-x11 \
   mesa-libGL-devel clang-devel pkgconf-pkg-config fontconfig-devel freetype-devel dejavu-sans-fonts ffmpeg
 ```
 
 ### 2. Rust toolchain
 
 Install stable Rust with [rustup](https://rustup.rs/). Use the checked-in dependency lockfile.
+
+For Linux accessibility, Cargo fetches a pinned AT-SPI revision from GitHub on the first build. See [the AccessKit adapter notes](vendor/README.md) for the source, licenses and update procedure.
 
 ### 3. Build & run
 
@@ -125,6 +127,9 @@ Copies can lose these attributes and filesystem timestamp precision varies. Chec
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+# Linux accessibility test in a private Xvfb and D-Bus session
+cargo build --locked
+bash scripts/check-accesskit.sh target/debug/flow
 # With b3sum, FFprobe and FFmpeg supporting libx264 and libsvtav1
 cargo test --locked -- --include-ignored --skip preview_all_encodes_landscape_and_portrait
 # With a compatible VAAPI device at /dev/dri/renderD128
