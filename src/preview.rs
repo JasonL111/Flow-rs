@@ -101,18 +101,24 @@ fn preview_file(
     cancel: &AtomicBool,
 ) -> Result<bool, FlowError> {
     let output_path = utils::tiny_companion_path(file_path, output_dir);
+    let source = Source::open(file_path)?;
+    let input = source.child_path();
+    let info = ffprobe_video_info(&input, cancel)?;
+    let (out_w, out_h, transpose) = preview_layout(&info.video)?;
     if utils::existing_output(&output_path)? {
+        info.verify_existing(
+            &source,
+            &output_path,
+            OutputKind::Preview(out_w, out_h),
+            cancel,
+        )?;
         let _ = tx.send(UiMessage::Log(format!(
-            "skipped: {} (preview exists: {})",
+            "skipped: {} (preview metadata matched: {})",
             file_path.display(),
             output_path.display()
         )));
         return Ok(false);
     }
-    let source = Source::open(file_path)?;
-    let input = source.child_path();
-    let info = ffprobe_video_info(&input, cancel)?;
-    let (out_w, out_h, transpose) = preview_layout(&info.video)?;
     let bitrate = info
         .bit_rate
         .ok_or_else(|| FlowError::Other("cannot read bitrate".into()))?;

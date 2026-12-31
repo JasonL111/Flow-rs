@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::error::FlowError;
 use crate::process::{self, Profile};
+use crate::storage::Source;
 use crate::utils;
 
 // Only the local media containers supported by the app. In particular, do not
@@ -284,13 +285,74 @@ impl VideoInfo {
         !self.extra.is_empty()
     }
 
+    /// Reuse only needs metadata. Never infer content equality or permission
+    /// to replace a file from this check.
+    pub(crate) fn verify_existing(
+        &self,
+        source: &Source,
+        path: &Path,
+        kind: OutputKind,
+        cancel: &AtomicBool,
+    ) -> Result<(), FlowError> {
+        let check = || {
+            let existing = Source::open(path)?;
+            let dst = ffprobe_video_info(&existing.child_path(), cancel)?;
+            existing.check()?;
+            source.check()?;
+            self.compare_existing(&dst, kind)
+        };
+        check().map_err(|err| match err {
+            FlowError::Cancelled => err,
+            FlowError::Other(reason) => FlowError::Other(format!(
+                "existing output conflict: {} ({reason})",
+                path.display()
+            )),
+        })
+    }
+
+    fn compare_existing(&self, dst: &Self, kind: OutputKind) -> Result<(), FlowError> {
+        self.verify_output(dst, kind)?;
+        // High-depth AV1 and original-format copies are checked by verify_output.
+        let pix = dst.video.pix_fmt.as_str();
+        match kind {
+            OutputKind::Compress if !self.video.av1_uses_10bit() && pix != "yuv420p" => {
+                return Err(FlowError::Other(format!(
+                    "expected 8-bit 4:2:0 AV1, got {pix}"
+                )));
+            }
+            OutputKind::Preview(..) if !matches!(pix, "yuv420p10le" | "yuv420p10be") => {
+                return Err(FlowError::Other(format!(
+                    "expected 10-bit 4:2:0 HEVC, got {pix}"
+                )));
+            }
+            _ => {}
+        }
+        // Average rates can drift after a stream copy. Compare each available
+        // pair within 1% of the source, never substitute the container rate.
+        for (i, (src, out)) in self.audio.iter().zip(&dst.audio).enumerate() {
+            if let (Some(a), Some(b)) = (bit_rate(&src.bit_rate), bit_rate(&out.bit_rate)) {
+                if a.abs_diff(b) > a / 100 {
+                    return Err(FlowError::Other(format!(
+                        "audio track {} bitrate mismatch: {a} vs {b} bps",
+                        i + 1
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify_output(&self, dst: &Self, kind: OutputKind) -> Result<(), FlowError> {
-        if !utils::verify_duration(self.duration, dst.duration)
-            || !self.video.duration_matches(&dst.video)
-        {
+        if !utils::verify_duration(self.duration, dst.duration) {
             return Err(FlowError::Other(format!(
-                "duration mismatch: source {:.3}s, output {:.3}s (including video check)",
+                "container duration mismatch: source {:.3}s, output {:.3}s",
                 self.duration, dst.duration
+            )));
+        }
+        if !self.video.duration_matches(&dst.video) {
+            return Err(FlowError::Other(format!(
+                "primary video duration mismatch: source {}, output {}",
+                self.video.duration, dst.video.duration
             )));
         }
 
@@ -330,22 +392,37 @@ impl VideoInfo {
             _ => {}
         }
         let size = (dst.video.width, dst.video.height);
-        if dst.video.codec_name != codec
-            || dst.video.rotation()? != rotation
+        if dst.video.codec_name != codec {
+            return Err(FlowError::Other(format!(
+                "video codec mismatch: expected {codec}, got {}",
+                dst.video.codec_name
+            )));
+        }
+        if dst.video.rotation()? != rotation
             // A vertical mirror can have a reported rotation of zero.
             || (matches!(kind, OutputKind::Preview(..)) && dst.video.display_axes()? != [1, 0, 0, 1])
             || size != (width, height)
-            || (!matches!(kind, OutputKind::Preview(..))
-                && !self.video.preserves_video_metadata(&dst.video))
-            || !same_tracks(&self.audio, &dst.audio)
-            || (!matches!(kind, OutputKind::Preview(..))
-                && !same_tracks(&self.subtitles, &dst.subtitles))
-            || (matches!(kind, OutputKind::Remux) && !same_tracks(&self.extra, &dst.extra))
-            || self.chapters != dst.chapters
         {
             return Err(FlowError::Other(
-                "output video, tracks or chapters do not match".into(),
+                "video dimensions or rotation mismatch".into(),
             ));
+        }
+        if !matches!(kind, OutputKind::Preview(..)) {
+            if !self.video.preserves_video_metadata(&dst.video) {
+                return Err(FlowError::Other("video color metadata mismatch".into()));
+            }
+            if !same_tracks(&self.subtitles, &dst.subtitles) {
+                return Err(FlowError::Other("subtitle tracks mismatch".into()));
+            }
+        }
+        if !same_tracks(&self.audio, &dst.audio) {
+            return Err(FlowError::Other("audio tracks mismatch".into()));
+        }
+        if matches!(kind, OutputKind::Remux) && !same_tracks(&self.extra, &dst.extra) {
+            return Err(FlowError::Other("extra tracks mismatch".into()));
+        }
+        if self.chapters != dst.chapters {
+            return Err(FlowError::Other("chapters mismatch".into()));
         }
         Ok(())
     }
@@ -445,6 +522,89 @@ mod tests {
         assert!(!utils::verify_duration(1.0, 0.5));
         assert!(utils::verify_duration(4.0, 4.05));
         assert!(!utils::verify_duration(4.0, 4.11));
+    }
+
+    #[test]
+    fn existing_outputs_keep_both_duration_tolerances() {
+        for (seconds, allowed) in [(4.0, 0.1), (60.0, 1.2), (3600.0, 2.0)] {
+            let mut src = parse(&clip("h264", json!(seconds))).unwrap();
+            src.video.duration = json!(seconds);
+            for video_only in [false, true] {
+                let mut dst = parse(&clip("av1", json!(seconds))).unwrap();
+                dst.video.duration = json!(seconds);
+                for delta in [allowed - 0.001, allowed + 0.001] {
+                    if video_only {
+                        dst.video.duration = json!(seconds - delta);
+                    } else {
+                        dst.duration = seconds - delta;
+                    }
+                    assert_eq!(
+                        src.compare_existing(&dst, OutputKind::Compress).is_ok(),
+                        delta < allowed
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn existing_outputs_compare_individual_audio_rates_only_when_available() {
+        let mut input = clip("h264", json!(4));
+        for rate in [json!(128000), json!("64000")] {
+            input["streams"].as_array_mut().unwrap().push(json!({
+                "codec_type":"audio", "codec_name":"aac", "sample_rate":"48000",
+                "channels":2, "channel_layout":"stereo", "bit_rate":rate
+            }));
+        }
+        let src = parse(&input).unwrap();
+        for (kind, codec, pix) in [
+            (OutputKind::Compress, "av1", "yuv420p"),
+            (OutputKind::Remux, "h264", "yuv420p"),
+            (OutputKind::Preview(320, 180), "hevc", "yuv420p10le"),
+        ] {
+            let mut dst = parse(&input).unwrap();
+            dst.video.codec_name = codec.into();
+            dst.video.pix_fmt = pix.into();
+            for rate in [
+                json!(63360),
+                json!("64640"),
+                json!(null),
+                json!("N/A"),
+                json!(0),
+            ] {
+                dst.audio[1].bit_rate = rate;
+                src.compare_existing(&dst, kind).unwrap();
+            }
+            for rate in [63359, 64641] {
+                dst.audio[1].bit_rate = json!(rate);
+                // The reuse heuristic does not gate publication of a fresh encode.
+                src.verify_output(&dst, kind).unwrap();
+                let err = src.compare_existing(&dst, kind).unwrap_err().to_string();
+                assert!(err.contains("audio track 2 bitrate mismatch"), "{err}");
+            }
+            dst.audio.pop();
+            assert!(src.compare_existing(&dst, kind).is_err());
+        }
+    }
+
+    #[test]
+    fn existing_outputs_require_the_expected_pixel_format_without_audio() {
+        let src = parse(&clip("h264", json!(4))).unwrap();
+        for (kind, codec, good, bad) in [
+            (OutputKind::Compress, "av1", "yuv420p", "yuv420p10le"),
+            (
+                OutputKind::Preview(320, 180),
+                "hevc",
+                "yuv420p10le",
+                "yuv420p",
+            ),
+        ] {
+            let mut dst = parse(&clip(codec, json!(4))).unwrap();
+            dst.video.pix_fmt = good.into();
+            src.compare_existing(&dst, kind).unwrap();
+            dst.video.pix_fmt = bad.into();
+            assert!(src.compare_existing(&dst, kind).is_err());
+        }
     }
 
     #[test]

@@ -439,22 +439,28 @@ impl CompressionPlan {
         let replace_source = self.replace;
         let dest = &self.encoded;
         let (faststart, ratio) = encoder.options();
-        for companion in [
-            keep_original.then_some(dest),
-            (keep_original || (replace_source && faststart)).then_some(&self.fallback),
-            faststart.then_some(&self.qtfail),
+        let mut matched = None;
+        for (companion, kind) in [
+            keep_original.then_some((dest, OutputKind::Compress)),
+            (keep_original || (replace_source && faststart))
+                .then_some((&self.fallback, OutputKind::Remux)),
+            faststart.then_some((&self.qtfail, OutputKind::Remux)),
         ]
         .into_iter()
         .flatten()
         {
             if utils::existing_output(companion)? {
-                log(format!(
-                    "skipped: {} (companion exists: {})",
-                    file_path.display(),
-                    companion.display()
-                ));
-                return Ok(false);
+                info.verify_existing(source, companion, kind, cancel)?;
+                matched.get_or_insert(companion);
             }
+        }
+        if let Some(companion) = matched {
+            log(format!(
+                "skipped: {} (companion metadata matched: {})",
+                file_path.display(),
+                companion.display()
+            ));
+            return Ok(false);
         }
         if dry_run {
             log(format!("would compress: {} -> {} (keep original: {}, final name depends on output size and Fast Start)",

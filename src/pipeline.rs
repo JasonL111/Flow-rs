@@ -7,7 +7,7 @@ use crate::compress::{reserve_fixed, CompressionPlan, EncoderConfig};
 use crate::error::FlowError;
 use crate::index::{sync_blake3_index, validate_target_for_scan};
 use crate::messages::UiMessage;
-use crate::probe::{ffprobe_duration, ffprobe_video_info, VideoInfo};
+use crate::probe::{ffprobe_duration, ffprobe_video_info, OutputKind, VideoInfo};
 use crate::process::check_cancel;
 use crate::storage::{self, Source};
 use crate::utils::{
@@ -236,6 +236,7 @@ fn filter_files(
 enum CompressionAction {
     Skip(String),
     Transfer(PathBuf),
+    CheckCopy(PathBuf, Option<Box<VideoInfo>>),
     Encode(Box<CompressionPlan>),
 }
 
@@ -269,16 +270,18 @@ fn plan_compression(
 ) -> Result<CompressionAction, FlowError> {
     use CompressionAction::*;
     let tagged = info.is_none();
-    if let Some(info) = info {
-        let codec = info.video.codec_name.as_str();
+    let mut inspected = None;
+    if let Some(input) = info {
+        let codec = input.video.codec_name.as_str();
         if codec_mode == "hevc_only" && !matches!(codec, "hevc" | "h265") {
             return Ok(Skip(format!("codec={codec}")));
         }
         if codec != "av1" {
             let plan =
-                CompressionPlan::new(path, output_dir, info, keep_original, encoder, reserved)?;
+                CompressionPlan::new(path, output_dir, input, keep_original, encoder, reserved)?;
             return Ok(Encode(Box::new(plan)));
         }
+        inspected = Some(input);
     } else if codec_mode == "hevc_only" {
         return Ok(Skip("already tagged".into()));
     }
@@ -296,7 +299,7 @@ fn plan_compression(
             return Ok(Transfer(reserve_destination(output_dir, path, reserved)?));
         }
         reserve_fixed(&dest, reserved)?;
-        return Ok(Skip(format!("destination exists: {}", dest.display())));
+        return Ok(CheckCopy(dest, inspected.map(Box::new)));
     }
     reserve_fixed(&dest, reserved)?;
     Ok(Transfer(dest))
@@ -378,6 +381,24 @@ pub fn compress_all_mp4(
             match action {
                 CompressionAction::Skip(reason) => {
                     log(tx, format!("skipped: {} ({reason})", path.display()));
+                    Ok(false)
+                }
+                CompressionAction::CheckCopy(dest, info) => {
+                    // Tagged inputs have no preflight probe. Read them only
+                    // when a separate destination would otherwise be skipped.
+                    let info = match info {
+                        Some(info) => info,
+                        None => Box::new(ffprobe_video_info(&source.child_path(), cancel)?),
+                    };
+                    info.verify_existing(&source, &dest, OutputKind::Remux, cancel)?;
+                    log(
+                        tx,
+                        format!(
+                            "skipped: {} (copy metadata matched: {})",
+                            path.display(),
+                            dest.display()
+                        ),
+                    );
                     Ok(false)
                 }
                 CompressionAction::Transfer(dest) => {
@@ -612,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn tagged_dry_run_never_creates_output_and_retries_skip_existing() {
+    fn tagged_dry_run_never_creates_output() {
         let dir = directory();
         let root = dir.path();
         let out = root.join("custom");
@@ -625,8 +646,39 @@ mod tests {
         assert!(!out.exists());
         assert_eq!(run(false).unwrap(), 1);
         assert_eq!(fs::read(out.join("x_av1.mp4")).unwrap(), b"x");
+        assert!(root.join("x_av1.mp4").exists());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libsvtav1 and FFprobe"]
+    fn tagged_retry_checks_only_the_matching_destination() {
+        let dir = directory();
+        let root = dir.path();
+        let out = root.join("custom");
+        let src = root.join("x_av1.mp4");
+        sample(&src, &["-c:v", "libsvtav1", "-preset", "12"]);
+        let run = |dry| {
+            compress_all_mp4(
+                root,
+                &out,
+                &encoder(),
+                dry,
+                true,
+                "non_av1",
+                &mpsc::channel().0,
+                &Arc::default(),
+            )
+        };
+        assert_eq!(run(false).unwrap(), 1);
         fs::write(out.join("other.mp4"), b"not media, must not be probed").unwrap();
         assert_eq!(run(false).unwrap(), 0);
+        fs::write(out.join("x_av1.mp4"), b"x").unwrap();
+        for dry in [true, false] {
+            assert!(run(dry)
+                .unwrap_err()
+                .to_string()
+                .contains("existing output conflict"));
+        }
         assert!(root.join("x_av1.mp4").exists());
     }
 
@@ -851,6 +903,69 @@ mod tests {
             assert_eq!(count, 0);
             assert_eq!(fs::read(&src).unwrap(), before);
             assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, AAC, libsvtav1 and FFprobe"]
+    fn existing_media_conflicts_preserve_both_files_in_dry_run_and_live() {
+        let dir = directory();
+        let root = dir.path();
+        let src = root.join("clip.mp4");
+        let out = root.join("out");
+        let dest = out.join("clip_av1.mp4");
+        let preview = out.join("clip_tiny.mp4");
+        let make = |rate| {
+            sample(
+                &src,
+                &[
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=1",
+                    "-c:v",
+                    "libx264",
+                    "-crf",
+                    "0",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    rate,
+                ],
+            )
+        };
+        make("64k");
+        let (tx, _) = mpsc::channel();
+        let cancel = Arc::default();
+        let run =
+            |dry| compress_all_mp4(root, &out, &encoder(), dry, true, "non_av1", &tx, &cancel);
+        assert_eq!(run(false).unwrap(), 1);
+        let encoded = fs::read(&dest).unwrap();
+        assert_eq!(run(true).unwrap(), 0);
+        assert_eq!(run(false).unwrap(), 0);
+
+        make("128k");
+        let original = fs::read(&src).unwrap();
+        fs::write(&preview, &encoded).unwrap();
+        for dry in [true, false] {
+            let error = run(dry).unwrap_err().to_string();
+            assert!(error.contains("audio track 1 bitrate mismatch"), "{error}");
+            assert!(error.contains("clip_av1.mp4"), "{error}");
+            let error = crate::preview::preview_all(root, &out, "", dry, &tx, &cancel)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("video codec mismatch"), "{error}");
+            assert_eq!(fs::read(&preview).unwrap(), encoded);
+            assert_eq!(fs::read(&dest).unwrap(), encoded);
+            assert_eq!(fs::read(&src).unwrap(), original);
+        }
+        fs::write(&dest, b"x").unwrap();
+        for dry in [true, false] {
+            let error = run(dry).unwrap_err().to_string();
+            assert!(error.contains("existing output conflict"), "{error}");
+            assert_eq!(fs::read(&dest).unwrap(), b"x");
+            assert_eq!(fs::read(&src).unwrap(), original);
         }
     }
 

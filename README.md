@@ -89,7 +89,13 @@ Full Pipeline rejects a separate compression output at Root because the next Sor
 
 SVT-AV1 and VAAPI encode 4:2:0 video. Flow targets 10-bit output for recognized 10-, 12-, 14- and 16-bit formats and checks the result before publishing it. Other inputs use the 8-bit path. VAAPI needs P010 and 10-bit AV1 encoding support for the 10-bit path. Keep the originals if you need higher precision or 4:2:2 or 4:4:4 chroma.
 
-In `non_av1` mode, AV1 inputs and files tagged `_av1`, `_oth` or `_qtfail` can be copied or moved without encoding. In `hevc_only` mode they stay in place. Flow avoids remuxing an already optimized Fast Start input and skips existing fallback companions. Existing companions and previews can be skipped by name. Check their contents before relying on them. Preview targets 1/20 of the source bitrate with a 300 kb/s floor and a maximum of 1/6 of the source bitrate or the target, whichever is greater.
+In `non_av1` mode, AV1 inputs and files tagged `_av1`, `_oth` or `_qtfail` can be copied or moved without encoding. In `hevc_only` mode they stay in place. Flow avoids remuxing an already optimized Fast Start input.
+
+Before skipping an existing companion, preview or separate copy, Dry Run and Live compare FFprobe metadata. Container and primary video durations use the same tolerance as new outputs (2% of the source duration, clamped to 0.1–2 seconds and capped at 10%). Flow checks the expected video format, orientation, dimensions and relevant tracks. It compares each audio track’s average bitrate within 1% of the source when both rates are available. Missing rates are omitted. No audio or video content is sampled. Matching metadata cannot establish that the contents or encoder settings are identical.
+
+An unreadable or conflicting output fails that item and leaves both files in place. The batch continues with other files. A failed compression batch stops Full Pipeline before indexing.
+
+Preview targets 1/20 of the source bitrate with a 300 kb/s floor and a maximum of 1/6 of the source bitrate or the target, whichever is greater.
 
 Previews choose landscape or portrait using pixel aspect ratio, rotation and reflection. Unknown pixel ratios default to square pixels. Rotated or mirrored inputs require FFmpeg with `-display_rotation` and a driver supporting the corresponding `transpose_vaapi` operation. Incomplete display matrices and unsupported transformations produce a preview error.
 
