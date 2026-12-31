@@ -2,11 +2,11 @@
 // Licensed under the Apache License, Version 2.0 (found in
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
+// Modified for Flow to support zbus 6. See vendor/README.md.
 
 use crate::{
     atspi::{ObjectId, interfaces::*},
     context::get_or_init_app_context,
-    executor::{Executor, Task},
 };
 use accesskit_atspi_common::{
     NodeId, NodeIdOrRoot, ObjectEvent, PlatformNode, PlatformRoot, Property, WindowEvent,
@@ -18,75 +18,64 @@ use atspi::{
 };
 use std::{env::var, io};
 use zbus::{
-    Address, Connection, Result,
+    Address, Connection, Result, Str, Variant,
     connection::Builder,
     names::{BusName, InterfaceName, MemberName, OwnedUniqueName},
-    zvariant::{Str, Value},
 };
 
 pub(crate) struct Bus {
     conn: Connection,
-    _task: Task<()>,
-    socket_proxy: SocketProxy<'static>,
+    unique_name: OwnedUniqueName,
 }
 
 impl Bus {
-    pub(crate) async fn new(
-        session_bus: &Connection,
-        executor: &Executor<'_>,
-    ) -> zbus::Result<Self> {
+    pub(crate) async fn new(session_bus: &Connection) -> zbus::Result<Self> {
         let address = match var("AT_SPI_BUS_ADDRESS") {
             Ok(address) if !address.is_empty() => address,
             _ => BusProxy::new(session_bus).await?.get_address().await?,
         };
         let address: Address = address.as_str().try_into()?;
-        let conn = Builder::address(address)?
-            .internal_executor(false)
-            .build()
-            .await?;
-        let conn_copy = conn.clone();
-        let _task = executor.spawn(
-            async move {
-                loop {
-                    conn_copy.executor().tick().await;
-                }
-            },
-            "accesskit_atspi_bus_task",
-        );
-        let socket_proxy = SocketProxy::new(&conn).await?;
-        let mut bus = Bus {
-            conn,
-            _task,
-            socket_proxy,
-        };
+        let conn = Builder::address(address).build().await?;
+        let unique_name = conn
+            .unique_name()
+            .cloned()
+            .ok_or(zbus::Error::InvalidReply)?;
+        let bus = Bus { conn, unique_name };
         bus.register_root_node().await?;
         Ok(bus)
     }
 
     fn unique_name(&self) -> &OwnedUniqueName {
-        self.conn.unique_name().unwrap()
+        &self.unique_name
     }
 
-    async fn register_root_node(&mut self) -> Result<()> {
+    async fn register_root_node(&self) -> Result<()> {
         let node = PlatformRoot::new(get_or_init_app_context());
         let path = ObjectId::Root.path();
 
+        // In zbus 6, at() returns None when the new interface was installed.
         if self
             .conn
             .object_server()
             .at(path.clone(), ApplicationInterface(node.clone()))
             .await?
+            .is_none()
         {
-            self.socket_proxy
-                .embed(&(self.unique_name().as_str(), ObjectId::Root.path().into()))
-                .await?;
-
             self.conn
                 .object_server()
                 .at(
                     path,
                     RootAccessibleInterface::new(self.unique_name().to_owned(), node),
                 )
+                .await?;
+
+            // The registry can query the root as soon as it receives Embed.
+            SocketProxy::new(&self.conn)
+                .await?
+                .embed(&atspi::ObjectRef::new_owned(
+                    self.unique_name().clone(),
+                    ObjectId::Root.path(),
+                ))
                 .await?;
         }
 
@@ -151,7 +140,7 @@ impl Bus {
         map_or_ignoring_broken_pipe(
             self.conn.object_server().at(path, interface).await,
             false,
-            |result| result,
+            |duplicate| duplicate.is_none(),
         )
     }
 
@@ -250,7 +239,7 @@ impl Bus {
             }
             ObjectEvent::BoundsChanged(bounds) => {
                 let mut body = EventBodyBorrowed::default();
-                body.any_data = Value::from(bounds);
+                body.any_data = Variant::from(bounds);
                 self.emit_event(target, interface, signal, body).await
             }
             ObjectEvent::CaretMoved(offset) => {
@@ -302,8 +291,8 @@ impl Bus {
                         };
                         parent.to_address(self.unique_name().inner()).into()
                     }
-                    Property::Role(value) => Value::U32(value as u32),
-                    Property::Value(value) => Value::F64(value),
+                    Property::Role(value) => Variant::U32(value as u32),
+                    Property::Value(value) => Variant::F64(value),
                 };
                 self.emit_event(target, interface, signal, body).await
             }

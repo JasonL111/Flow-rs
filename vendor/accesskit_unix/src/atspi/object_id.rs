@@ -2,14 +2,12 @@
 // Licensed under the Apache License, Version 2.0 (found in
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
+// Modified for Flow to support zbus 6. See vendor/README.md.
 
 use crate::atspi::OwnedObjectAddress;
 use accesskit_atspi_common::{NodeId, PlatformNode};
 use serde::{Serialize, Serializer};
-use zbus::{
-    names::UniqueName,
-    zvariant::{ObjectPath, OwnedObjectPath, Signature, Structure, Type},
-};
+use zbus::{ObjectPath, OwnedObjectPath, Signature, Structure, Type, names::UniqueName};
 
 const ACCESSIBLE_PATH_PREFIX: &str = "/org/a11y/atspi/accessible/";
 const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";

@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0 (found in
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
+// Modified for Flow to support zbus 6. See vendor/README.md.
 
 use accesskit::{ActivationHandler, DeactivationHandler};
 use accesskit_atspi_common::{Adapter as AdapterImpl, AppContext, Event};
@@ -25,8 +26,7 @@ use zbus::{Connection, connection::Builder};
 
 use crate::{
     adapter::{AdapterState, Callback, Message},
-    atspi::{Bus, map_or_ignoring_broken_pipe},
-    executor::Executor,
+    atspi::Bus,
     util::block_on,
 };
 
@@ -53,15 +53,16 @@ pub(crate) fn get_or_init_messages() -> Sender<Message> {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
             thread::spawn(|| {
-                let executor = Executor::new();
-                block_on(executor.run(async {
-                    if let Ok(session_bus) = Builder::session() {
-                        if let Ok(session_bus) = session_bus.internal_executor(false).build().await
-                        {
-                            run_event_loop(&executor, session_bus, rx).await.unwrap();
-                        }
+                // zbus 6 drives both connections on its own runtime. Keep
+                // a missing or disconnected accessibility bus non-fatal.
+                block_on(async {
+                    let Ok(session_bus) = Builder::session().build().await else {
+                        return;
+                    };
+                    if let Err(error) = run_event_loop(session_bus, rx).await {
+                        eprintln!("AccessKit session ended: {error}");
                     }
-                }))
+                });
             });
 
             tx
@@ -135,21 +136,7 @@ fn deactivate_adapter(entry: &mut AdapterEntry) {
     }
 }
 
-async fn run_event_loop(
-    executor: &Executor<'_>,
-    session_bus: Connection,
-    rx: Receiver<Message>,
-) -> zbus::Result<()> {
-    let session_bus_copy = session_bus.clone();
-    let _session_bus_task = executor.spawn(
-        async move {
-            loop {
-                session_bus_copy.executor().tick().await;
-            }
-        },
-        "accesskit_session_bus_task",
-    );
-
+async fn run_event_loop(session_bus: Connection, rx: Receiver<Message>) -> zbus::Result<()> {
     let status = StatusProxy::new(&session_bus).await?;
     let changes = status.receive_screen_reader_enabled_changed().await.fuse();
     pin!(changes);
@@ -166,12 +153,26 @@ async fn run_event_loop(
     loop {
         select! {
             change = changes.next() => {
-                atspi_bus = None;
-                if let Some(change) = change {
-                    if change.get().await? {
-                        atspi_bus = map_or_ignoring_broken_pipe(Bus::new(&session_bus, executor).await, None, Some)?;
-                    }
+                let Some(change) = change else { return Ok(()) };
+                let enabled = change.get().await?;
+                // A repeated property notification must not replace the connection
+                // that owns the object paths of an already active adapter.
+                if enabled == atspi_bus.is_some() {
+                    continue;
                 }
+                atspi_bus = if enabled {
+                    match Bus::new(&session_bus).await {
+                        Ok(bus) => Some(bus),
+                        Err(error) => {
+                            // Keep listening for a later activation if AT-SPI
+                            // has not finished starting with the desktop.
+                            eprintln!("Cannot connect to AT-SPI: {error}");
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 for entry in &mut adapters {
                     if atspi_bus.is_some() {
                         activate_adapter(entry);
@@ -181,9 +182,8 @@ async fn run_event_loop(
                 }
             }
             message = messages.next() => {
-                if let Some(message) = message {
-                    process_adapter_message(&atspi_bus, &mut adapters, message).await?;
-                }
+                let Some(message) = message else { return Ok(()) };
+                process_adapter_message(&atspi_bus, &mut adapters, message).await?;
             }
         }
     }

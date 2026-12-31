@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0 (found in
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
+// Modified for Flow to support zbus 6. See vendor/README.md.
 
 /// ## Compatibility with async runtimes
 ///
@@ -21,7 +22,6 @@ compile_error!(
 mod adapter;
 mod atspi;
 mod context;
-mod executor;
 mod util;
 
 pub use adapter::Adapter;

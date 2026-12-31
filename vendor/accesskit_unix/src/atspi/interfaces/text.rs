@@ -2,8 +2,9 @@
 // Licensed under the Apache License, Version 2.0 (found in
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
+// Modified for Flow to support zbus 6. See vendor/README.md.
 
-use accesskit_atspi_common::{PlatformNode, Rect};
+use accesskit_atspi_common::PlatformNode;
 use atspi::{CoordType, Granularity, ScrollType};
 use std::collections::HashMap;
 use zbus::{fdo, interface};
@@ -73,9 +74,16 @@ impl TextInterface {
             .map_err(self.map_error())
     }
 
-    fn get_character_extents(&self, offset: i32, coord_type: CoordType) -> fdo::Result<Rect> {
+    // AT-SPI Text returns four separate integers. Use an explicit tuple so
+    // zbus also advertises four out arguments in D-Bus introspection.
+    fn get_character_extents(
+        &self,
+        offset: i32,
+        coord_type: CoordType,
+    ) -> fdo::Result<(i32, i32, i32, i32)> {
         self.node
             .character_extents(offset, coord_type)
+            .map(|rect| (rect.x, rect.y, rect.width, rect.height))
             .map_err(self.map_error())
     }
 
@@ -121,9 +129,10 @@ impl TextInterface {
         start_offset: i32,
         end_offset: i32,
         coord_type: CoordType,
-    ) -> fdo::Result<Rect> {
+    ) -> fdo::Result<(i32, i32, i32, i32)> {
         self.node
             .range_extents(start_offset, end_offset, coord_type)
+            .map(|rect| (rect.x, rect.y, rect.width, rect.height))
             .map_err(self.map_error())
     }
 

@@ -50,6 +50,8 @@ sudo dnf install -y gcc git libXi-devel libXcursor-devel libXrandr-devel libXine
 
 通过 [rustup](https://rustup.rs/) 安装稳定版 Rust，构建时使用仓库内锁定的依赖版本。
 
+Linux 无障碍支持使用固定版本的 AT-SPI。首次构建时 Cargo 会从 GitHub 获取对应提交。源码、许可证和更新步骤见 [AccessKit 适配器说明](vendor/README.md)。
+
 ### 3. 构建与运行
 
 ```bash
@@ -125,6 +127,9 @@ b3sum -c MP4_C.b3
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+# 使用独立的 Xvfb 和 D-Bus 会话测试 Linux 无障碍功能
+cargo build --locked
+bash scripts/check-accesskit.sh target/debug/flow
 # 需要 b3sum、FFprobe 和支持 libx264、libsvtav1 的 FFmpeg
 cargo test --locked -- --include-ignored --skip preview_all_encodes_landscape_and_portrait
 # 需要 /dev/dri/renderD128 上的兼容 VAAPI 设备
