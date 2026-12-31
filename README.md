@@ -87,6 +87,8 @@ Full Pipeline rejects a separate compression output at Root because the next Sor
 | **Size keep ratio** | The AV1 file must be smaller than 90% of the original by default. Otherwise Flow keeps the original content and uses `_oth` for companion files |
 | **Fast Start MP4** | Move the `moov` atom to the front. If the size test fails, try `qt-faststart`. A failed remux logs a warning and uses `_qtfail` for the unmodified content |
 
+SVT-AV1 and VAAPI encode 4:2:0 video. Flow targets 10-bit output for recognized 10-, 12-, 14- and 16-bit formats and checks the result before publishing it. Other inputs use the 8-bit path. VAAPI needs P010 and 10-bit AV1 encoding support for the 10-bit path. Keep the originals if you need higher precision or 4:2:2 or 4:4:4 chroma.
+
 In `non_av1` mode, AV1 inputs and files tagged `_av1`, `_oth` or `_qtfail` can be copied or moved without encoding. In `hevc_only` mode they stay in place. Flow avoids remuxing an already optimized Fast Start input and skips existing fallback companions. Existing companions and previews can be skipped by name. Check their contents before relying on them. Preview targets 1/20 of the source bitrate with a 300 kb/s floor and a maximum of 1/6 of the source bitrate or the target, whichever is greater.
 
 Previews choose landscape or portrait using pixel aspect ratio, rotation and reflection. Unknown pixel ratios default to square pixels. Rotated or mirrored inputs require FFmpeg with `-display_rotation` and a driver supporting the corresponding `transpose_vaapi` operation. Incomplete display matrices and unsupported transformations produce a preview error.
@@ -130,7 +132,7 @@ cargo test --locked
 # Linux accessibility test in a private Xvfb and D-Bus session
 cargo build --locked
 bash scripts/check-accesskit.sh target/debug/flow
-# With b3sum, FFprobe and FFmpeg supporting libx264 and libsvtav1
+# With b3sum, FFprobe and FFmpeg supporting libx264, libopenjpeg and libsvtav1
 cargo test --locked -- --include-ignored --skip preview_all_encodes_landscape_and_portrait
 # With a compatible VAAPI device at /dev/dri/renderD128
 cargo test --locked preview_all_encodes_landscape_and_portrait -- --ignored

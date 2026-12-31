@@ -26,7 +26,7 @@ pub struct Stream {
     pub width: u32,
     pub height: u32,
     sample_aspect_ratio: Option<String>,
-    pix_fmt: String,
+    pub(crate) pix_fmt: String,
     channels: Option<u32>,
     channel_layout: Option<String>,
     sample_rate: Value,
@@ -133,9 +133,36 @@ impl Stream {
         Ok(degrees.rem_euclid(360.0) as u16)
     }
 
-    pub fn is_10bit(&self) -> bool {
-        let pix = self.pix_fmt.to_lowercase();
-        pix.contains("10le") || pix.ends_with("10be") || pix.ends_with("p10")
+    /// Both AV1 backends target 4:2:0 at either 8 or 10 bits per component.
+    /// FFmpeg names packed formats by layout or total bits per pixel.
+    pub(crate) fn av1_uses_10bit(&self) -> bool {
+        let pix = self.pix_fmt.to_ascii_lowercase();
+        let name = pix
+            .strip_suffix("le")
+            .or_else(|| pix.strip_suffix("be"))
+            .unwrap_or(&pix);
+        match name {
+            "p010" | "p210" | "p410" | "nv20" | "y210" | "x2rgb10" | "x2bgr10" | "xv30"
+            | "p012" | "p212" | "p412" | "y212" | "xv36" | "xyz12" | "p016" | "p216" | "p416"
+            | "rgb48" | "bgr48" | "rgba64" | "bgra64" | "ayuv64" | "ya16" | "rgbaf16" => true,
+            _ => ["10", "12", "14", "16"].iter().any(|depth| {
+                matches!(
+                    name.strip_suffix(depth),
+                    Some(
+                        "yuv420p"
+                            | "yuv422p"
+                            | "yuv440p"
+                            | "yuv444p"
+                            | "yuva420p"
+                            | "yuva422p"
+                            | "yuva444p"
+                            | "gbrp"
+                            | "gbrap"
+                            | "gray"
+                    )
+                )
+            }),
+        }
     }
 
     fn duration_matches(&self, other: &Self) -> bool {
@@ -154,8 +181,7 @@ impl Stream {
                 None | Some("" | "unknown" | "unspecified" | "reserved")
             ) || src == dst
         };
-        (!self.is_10bit() || other.is_10bit())
-            && color_matches(&self.color_primaries, &other.color_primaries)
+        color_matches(&self.color_primaries, &other.color_primaries)
             && color_matches(&self.color_transfer, &other.color_transfer)
             && color_matches(&self.color_space, &other.color_space)
             && color_matches(&self.color_range, &other.color_range)
@@ -286,6 +312,23 @@ impl VideoInfo {
                 self.video.rotation()?,
             ),
         };
+        // Check the actual decoded output format, not the encoder input
+        // surface (e.g. P010) or the depth we would choose for a new encode.
+        match kind {
+            OutputKind::Compress
+                if self.video.av1_uses_10bit()
+                    && !matches!(dst.video.pix_fmt.as_str(), "yuv420p10le" | "yuv420p10be") =>
+            {
+                return Err(FlowError::Other(format!(
+                    "expected 10-bit 4:2:0 AV1 for {}, got {}",
+                    self.video.pix_fmt, dst.video.pix_fmt
+                )));
+            }
+            OutputKind::Remux if self.video.pix_fmt != dst.video.pix_fmt => {
+                return Err(FlowError::Other("remux changed pixel format".into()));
+            }
+            _ => {}
+        }
         let size = (dst.video.width, dst.video.height);
         if dst.video.codec_name != codec
             || dst.video.rotation()? != rotation
@@ -497,6 +540,48 @@ mod tests {
             assert!(source.requires_original());
             assert!(source.verify_output(&regular, OutputKind::Remux).is_err());
             source.verify_output(&source, OutputKind::Remux).unwrap();
+        }
+    }
+
+    #[test]
+    fn av1_depth_selection_and_verification_are_distinct_from_remux() {
+        let mut src = parse(&clip("hevc", json!(4))).unwrap();
+        let mut out = parse(&clip("av1", json!(4))).unwrap();
+        let mut remux = parse(&clip("hevc", json!(4))).unwrap();
+        for pix in [
+            "yuv420p", "yuv422p", "nv12", "rgb565le", "rgb24", "unknown", "",
+        ] {
+            src.video.pix_fmt = pix.into();
+            assert!(!src.video.av1_uses_10bit(), "{pix}");
+            src.verify_output(&out, OutputKind::Compress).unwrap();
+        }
+        for pix in [
+            "yuv420p10le",
+            "yuv422p10be",
+            "p010le",
+            "yuv444p12le",
+            "p212be",
+            "gbrp14le",
+            "gray16be",
+            "yuv420p16le",
+            "p016le",
+            "rgb48be",
+        ] {
+            src.video.pix_fmt = pix.into();
+            assert!(src.video.av1_uses_10bit(), "{pix}");
+            for bad in ["yuv420p", "yuv420p12le", "yuv422p10le", ""] {
+                out.video.pix_fmt = bad.into();
+                assert!(
+                    src.verify_output(&out, OutputKind::Compress).is_err(),
+                    "{pix} -> {bad}"
+                );
+            }
+            out.video.pix_fmt = "yuv420p10le".into();
+            src.verify_output(&out, OutputKind::Compress).unwrap();
+            remux.video.pix_fmt = pix.into();
+            src.verify_output(&remux, OutputKind::Remux).unwrap();
+            remux.video.pix_fmt = "yuv420p".into();
+            assert!(src.verify_output(&remux, OutputKind::Remux).is_err());
         }
     }
 
