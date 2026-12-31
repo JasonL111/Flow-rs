@@ -229,11 +229,12 @@ impl FlowApp {
                         total,
                         detail,
                     } => {
-                        self.progress.current = current;
-                        self.progress.total = total;
-                        self.progress.detail = detail;
-                        self.progress.file_current = 0;
-                        self.progress.file_total = 0;
+                        self.progress = ProgressState {
+                            current,
+                            total,
+                            detail,
+                            ..ProgressState::default()
+                        };
                     }
                     UiMessage::FileProgress {
                         file_idx,
@@ -242,6 +243,10 @@ impl FlowApp {
                         total_us,
                         filename,
                     } => {
+                        // File indices are one-based. The active file still
+                        // needs verification and publication, even at 100%.
+                        self.progress.current = file_idx.saturating_sub(1);
+                        self.progress.total = file_total;
                         self.progress.file_current = file_idx;
                         self.progress.file_total = file_total;
                         self.progress.file_ts_us = ts_us;
@@ -1319,6 +1324,66 @@ mod tests {
             }
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn first_encode_renders_progress_without_reusing_a_previous_stage() {
+        for (action, index, total, verb) in [
+            (AppAction::Compress, 1, 1, "Compressing"),
+            (AppAction::Preview, 1, 3, "Previewing"),
+            (AppAction::FullPipeline, 1, 2, "Compressing"),
+            (AppAction::Compress, 2, 3, "Compressing"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = selected(Path::new("media"), action);
+            let (tx, rx) = channel();
+            app.ui_rx = Some(rx);
+            app.running = true;
+            if action == AppAction::FullPipeline {
+                tx.send(UiMessage::Progress {
+                    current: 10,
+                    total: 10,
+                    detail: "filter".into(),
+                })
+                .unwrap();
+            }
+            tx.send(UiMessage::FileProgress {
+                file_idx: index,
+                file_total: total,
+                ts_us: 500_000,
+                total_us: 2_000_000,
+                filename: "camera.mp4".into(),
+            })
+            .unwrap();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 750.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| app.render(ui));
+            frame.textures_delta.clear();
+            let visible = |text: &str| {
+                frame.shapes.iter().any(
+                    |s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text),
+                )
+            };
+            assert!(visible(&format!("{} / {total} camera.mp4", index - 1)));
+            assert!(visible(&format!(
+                "{verb} camera.mp4 ({index}/{total}) — 25%"
+            )));
+
+            tx.send(UiMessage::Progress {
+                current: index,
+                total,
+                detail: "camera.mp4".into(),
+            })
+            .unwrap();
+            app.process_messages();
+            assert_eq!(app.progress.current, index);
+            assert_eq!(app.progress.file_total, 0);
+        }
     }
 
     #[test]

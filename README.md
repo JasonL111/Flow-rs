@@ -71,6 +71,8 @@ Leave the compression output empty or choose the source directory to process eac
 
 Sort skips hidden entries, version-controlled project trees, managed folders and the default output folders. Full Pipeline also excludes the selected output subfolder from sorting. Keep other custom outputs outside the sorting tree. Sort and Filter preserve duplicate files using names such as `clip__1.mp4`, even when the contents match.
 
+Full Pipeline rejects a separate compression output at Root because the next Sort would move existing exports. Choose a dedicated subfolder, process in place or run Compress separately. In-place processing in a subfolder scanned by Filter, such as `MP4/day/`, still quarantines clips of 3 seconds or less before compression. Filter skips hidden and managed subfolders such as `LOW_QUALITY/` and `MP4_C/`. Selecting one of these directly as a compression source can still process its files. The progress panel shows which file is being inspected, then tracks batch and per-file encoding progress.
+
 ### Settings
 
 | Setting | Behavior |
@@ -83,7 +85,7 @@ Sort skips hidden entries, version-controlled project trees, managed folders and
 
 In `non_av1` mode, AV1 inputs and files tagged `_av1`, `_oth` or `_qtfail` can be copied or moved without encoding. In `hevc_only` mode they stay in place. Flow avoids remuxing an already optimized Fast Start input and skips existing fallback companions. Existing companions and previews can be skipped by name. Check their contents before relying on them. Preview targets 1/20 of the source bitrate with a 300 kb/s floor and a maximum of 1/6 of the source bitrate or the target, whichever is greater.
 
-Previews use display orientation. Rotated inputs require FFmpeg with `-display_rotation` and a driver supporting `transpose_vaapi`.
+Previews choose landscape or portrait using pixel aspect ratio, rotation and reflection. Unknown pixel ratios default to square pixels. Rotated or mirrored inputs require FFmpeg with `-display_rotation` and a driver supporting the corresponding `transpose_vaapi` operation. Incomplete display matrices and unsupported transformations produce a preview error.
 
 ### SVT-AV1 options
 
@@ -93,7 +95,7 @@ Previews use display orientation. Rotated inputs require FFmpeg with `-display_r
 
 ## Checking a BLAKE3 baseline
 
-Each record contains 64 lowercase hexadecimal digits, two spaces and a path relative to the scan directory. Sync hashes only new paths. It retains previous hashes and missing entries so verification can detect changed or deleted files. Run the check from the scan directory, even when the index is stored elsewhere.
+Each record contains 64 lowercase hexadecimal digits, two spaces and a path relative to the scan directory. Both Dry Run and Live check that each file present can be opened for reading. Live hashes only new paths. It retains previous hashes and missing entries so verification can detect changed or deleted files. Run the check from the scan directory, even when the index is stored elsewhere.
 
 ```bash
 cd /data/import/MP4_C

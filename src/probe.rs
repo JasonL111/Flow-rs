@@ -25,6 +25,7 @@ pub struct Stream {
     pub codec_name: String,
     pub width: u32,
     pub height: u32,
+    sample_aspect_ratio: Option<String>,
     pix_fmt: String,
     channels: Option<u32>,
     channel_layout: Option<String>,
@@ -40,7 +41,80 @@ pub struct Stream {
     side_data_list: Vec<Value>,
 }
 
+// FFprobe writes the MP4 display matrix as three labelled rows. The first
+// two axes use 16.16 fixed point. Translation in the last row does not
+// affect orientation, but perspective and scaling cannot be reproduced by
+// a simple transpose. Never infer a reflection from the angle alone.
+fn parse_display_axes(text: &str) -> Option<[i32; 4]> {
+    let mut lines = text.trim().lines();
+    let mut matrix = [[0_i32; 3]; 3];
+    for (i, row) in matrix.iter_mut().enumerate() {
+        let (label, values) = lines.next()?.split_once(':')?;
+        if label.trim().parse::<usize>().ok()? != i {
+            return None;
+        }
+        let mut values = values.split_whitespace();
+        for cell in row {
+            *cell = values.next()?.parse().ok()?;
+        }
+        if values.next().is_some() {
+            return None;
+        }
+    }
+    const ONE: i32 = 1 << 30;
+    let [[a, b, 0], [c, d, 0], [_, _, ONE]] = matrix else {
+        return None;
+    };
+    let axes = [a, b, c, d];
+    if lines.next().is_some() || axes.iter().any(|v| !matches!(v, 0 | 65536 | -65536)) {
+        return None;
+    }
+    Some(axes.map(i32::signum))
+}
+
 impl Stream {
+    /// Display aspect ratio before rotation. FFprobe reports pixel shape as
+    /// width:height and may omit it or use 0:1 when it is unknown.
+    pub(crate) fn display_aspect_ratio(&self) -> (u64, u64) {
+        let (num, den) = self
+            .sample_aspect_ratio
+            .as_deref()
+            .and_then(|sar| sar.split_once(':'))
+            .and_then(|(n, d)| Some((n.parse::<u32>().ok()?, d.parse::<u32>().ok()?)))
+            .filter(|&(n, d)| n > 0 && d > 0)
+            .unwrap_or((1, 1));
+        // Both factors fit in u32, so the cross products fit in u64.
+        (
+            u64::from(self.width) * u64::from(num),
+            u64::from(self.height) * u64::from(den),
+        )
+    }
+
+    /// Preview applies a hardware transform explicitly. Compression still
+    /// uses FFmpeg autorotation and its existing output checks.
+    pub(crate) fn display_axes(&self) -> Result<[i32; 4], FlowError> {
+        let mut matrices = self
+            .side_data_list
+            .iter()
+            .filter(|data| data["side_data_type"] == "Display Matrix");
+        if let Some(data) = matrices.next() {
+            return data["displaymatrix"]
+                .as_str()
+                .and_then(parse_display_axes)
+                .filter(|_| matrices.next().is_none())
+                .ok_or_else(|| {
+                    FlowError::Other("unsupported or incomplete preview display matrix".into())
+                });
+        }
+        // Older files may contain just a rotate tag.
+        Ok(match self.rotation()? {
+            90 => [0, -1, 1, 0],
+            180 => [-1, 0, 0, -1],
+            270 => [0, 1, -1, 0],
+            _ => [1, 0, 0, 1],
+        })
+    }
+
     /// FFprobe reports counter-clockwise degrees, including negative angles.
     /// Prefer the display matrix over legacy rotate tags when both exist.
     pub(crate) fn rotation(&self) -> Result<u16, FlowError> {
@@ -215,6 +289,8 @@ impl VideoInfo {
         let size = (dst.video.width, dst.video.height);
         if dst.video.codec_name != codec
             || dst.video.rotation()? != rotation
+            // A vertical mirror can have a reported rotation of zero.
+            || (matches!(kind, OutputKind::Preview(..)) && dst.video.display_axes()? != [1, 0, 0, 1])
             || size != (width, height)
             || (!matches!(kind, OutputKind::Preview(..))
                 && !self.video.preserves_video_metadata(&dst.video))
@@ -271,7 +347,7 @@ pub fn ffprobe_duration(file_path: &Path, cancel: &AtomicBool) -> Result<f64, Fl
 pub fn ffprobe_video_info(file_path: &Path, cancel: &AtomicBool) -> Result<VideoInfo, FlowError> {
     let out = probe(file_path, cancel, &[
         "-show_entries",
-        "format=duration,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,color_space,color_range,color_transfer,color_primaries,bit_rate,duration,channels,channel_layout,sample_rate:stream_disposition=attached_pic:stream_tags=language,title,rotate:stream_side_data=side_data_type,rotation:chapter=start_time,end_time:chapter_tags=title",
+        "format=duration,bit_rate:stream=codec_type,codec_name,width,height,sample_aspect_ratio,pix_fmt,color_space,color_range,color_transfer,color_primaries,bit_rate,duration,channels,channel_layout,sample_rate:stream_disposition=attached_pic:stream_tags=language,title,rotate:stream_side_data=side_data_type,rotation,displaymatrix:chapter=start_time,end_time:chapter_tags=title",
         "-of", "json",
     ])?;
     parse_video_info(&out)
@@ -394,6 +470,17 @@ mod tests {
         assert!(src
             .verify_output(&parse(&output).unwrap(), preview)
             .is_err());
+        output["streams"][0]["side_data_list"] = json!([{
+            "side_data_type":"Display Matrix", "rotation":0,
+            "displaymatrix":"00000000: 65536 0 0\n00000001: 0 -65536 0\n00000002: 0 0 1073741824"
+        }]);
+        assert!(src
+            .verify_output(&parse(&output).unwrap(), preview)
+            .is_err());
+        output["streams"][0]["side_data_list"][0]["displaymatrix"] =
+            json!("00000000: 65536 0 0\n00000001: 0 65536 0\n00000002: 0 0 1073741824");
+        src.verify_output(&parse(&output).unwrap(), preview)
+            .unwrap();
     }
 
     #[test]

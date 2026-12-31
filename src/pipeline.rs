@@ -19,6 +19,10 @@ fn log(tx: &Sender<UiMessage>, line: impl Into<String>) {
     let _ = tx.send(UiMessage::Log(line.into()));
 }
 
+fn batch_size(files: &[PathBuf]) -> Result<u32, FlowError> {
+    u32::try_from(files.len()).map_err(|_| FlowError::Other("too many files in batch".into()))
+}
+
 /// Individual operations return true only for successful work (or planned
 /// work in Dry Run). Skips and failures must not inflate the success count.
 /// Finish independent files, but never run the next stage on a failed batch.
@@ -30,8 +34,13 @@ pub(crate) fn run_batch(
     cancel: &AtomicBool,
     mut process: impl FnMut(&Path, u32, u32) -> Result<bool, FlowError>,
 ) -> Result<u32, FlowError> {
-    let total = u32::try_from(files.len())
-        .map_err(|_| FlowError::Other("too many files in batch".into()))?;
+    let total = batch_size(&files)?;
+    // Clear the previous stage's counts before the first long-running job.
+    let _ = tx.send(UiMessage::Progress {
+        current: 0,
+        total,
+        detail: stage.into(),
+    });
     let (mut done, mut skipped, mut failed) = (0_u32, 0_u32, 0_u32);
     let label = if dry_run { "planned" } else { "completed" };
     let mut first_failure = None;
@@ -187,18 +196,18 @@ pub fn filter_low_quality_videos(
     tx: &Sender<UiMessage>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<u32, FlowError> {
-    filter_excluding(root, &[], dry_run, threshold, tx, cancel)
+    let files = utils::iter_files(root, Scan::Filter, &[], cancel)?;
+    filter_files(root, files, dry_run, threshold, tx, cancel)
 }
 
-fn filter_excluding(
+fn filter_files(
     root: &Path,
-    excluded: &[&Path],
+    mut files: Vec<PathBuf>,
     dry_run: bool,
     threshold: f64,
     tx: &Sender<UiMessage>,
     cancel: &AtomicBool,
 ) -> Result<u32, FlowError> {
-    let mut files = utils::iter_files(root, Scan::Filter, excluded, cancel)?;
     files.retain(|path| {
         let ext = path.extension().unwrap_or_default();
         VIDEO_EXTS
@@ -316,9 +325,18 @@ pub fn compress_all_mp4(
     // Preflight the actual destination names, not just the input basenames.
     // Keep the probe results but release descriptors between files. Verify
     // the reopened input still matches the probe before doing any work.
+    let total = batch_size(&files)?;
     let mut jobs = Vec::with_capacity(files.len());
-    for path in &files {
+    for (i, path) in files.iter().enumerate() {
         check_cancel(cancel)?;
+        let _ = tx.send(UiMessage::Progress {
+            current: i as u32,
+            total,
+            detail: format!(
+                "Inspecting {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+        });
         match inspect_input(path, cancel) {
             Ok((metadata, info)) => {
                 // In-place applies to each input, including nested folders.
@@ -392,6 +410,13 @@ pub fn full_pipeline(
     let src_dir = compress_source.unwrap_or(&mp4_dir);
     let out_dir = compress_output.unwrap_or(src_dir);
     let scan = index_scan_root.unwrap_or(root);
+    // A separate destination at Root would feed its own outputs into Sort
+    // on the next run. There is no way to distinguish them from new imports.
+    if out_dir == root && src_dir != root {
+        return Err(FlowError::Other(
+            "Full Pipeline cannot use the sorting root as a separate compression output; choose a subfolder or use in-place compression".into(),
+        ));
+    }
     // Validate explicitly configured paths before the first file is moved.
     // The default source and destination may be created by earlier stages.
     storage::validate_output(&mp4_dir)?;
@@ -422,7 +447,18 @@ pub fn full_pipeline(
         );
     }
     let filtered = if occupied(&mp4_dir)? {
-        filter_excluding(&mp4_dir, &[out_dir], dry_run, 3.0, tx, cancel)?
+        // Exclude a separate export tree, but keep the compression input
+        // eligible for Filter, including when it lives inside that tree.
+        let output = (src_dir != out_dir).then_some(out_dir);
+        let mut files = utils::iter_files(&mp4_dir, Scan::Filter, output.as_slice(), cancel)?;
+        if out_dir != mp4_dir
+            && out_dir.starts_with(&mp4_dir)
+            && src_dir.starts_with(out_dir)
+            && src_dir != out_dir
+        {
+            files.extend(utils::iter_files(src_dir, Scan::Filter, &[], cancel)?);
+        }
+        filter_files(&mp4_dir, files, dry_run, 3.0, tx, cancel)?
     } else {
         log(tx, "no existing MP4 folder to filter");
         0
@@ -860,6 +896,136 @@ mod tests {
         assert_eq!(fs::read(old).unwrap(), before);
         assert_eq!(fs::read(src).unwrap(), before);
         assert_eq!(fs::read_dir(out).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn preflight_and_batch_progress_do_not_count_unfinished_files() {
+        let dir = directory();
+        let root = dir.path();
+        fs::write(root.join("a_av1.mp4"), b"one").unwrap();
+        fs::write(root.join("b_av1.mp4"), b"two").unwrap();
+        let (tx, rx) = mpsc::channel();
+        compress_all_mp4(
+            root,
+            &root.join("out"),
+            &encoder(),
+            true,
+            true,
+            "non_av1",
+            &tx,
+            &Arc::default(),
+        )
+        .unwrap();
+        let events: Vec<_> = rx
+            .try_iter()
+            .filter_map(|msg| match msg {
+                UiMessage::Progress {
+                    current,
+                    total,
+                    detail,
+                } => Some((current, total, detail)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (0, 2, "Inspecting a_av1.mp4".to_string()),
+                (1, 2, "Inspecting b_av1.mp4".to_string()),
+                (0, 2, "compress".to_string()),
+                (1, 2, "a_av1.mp4".to_string()),
+                (2, 2, "b_av1.mp4".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn separate_pipeline_output_at_sort_root_fails_before_any_move() {
+        let dir = directory();
+        let root = dir.path();
+        let src = root.join("MP4");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("clip_av1.mp4"), b"source").unwrap();
+        fs::write(root.join("clip_av1.mp4"), b"export").unwrap();
+        fs::write(root.join("new.mp4"), b"import").unwrap();
+        for keep in [true, false] {
+            for dry in [true, false] {
+                let result = full_pipeline(
+                    root,
+                    &encoder(),
+                    dry,
+                    keep,
+                    "non_av1",
+                    Some(&src),
+                    Some(root),
+                    None,
+                    None,
+                    &mpsc::channel().0,
+                    &Arc::default(),
+                );
+                assert!(result.unwrap_err().to_string().contains("sorting root"));
+                assert_eq!(fs::read(root.join("clip_av1.mp4")).unwrap(), b"export");
+                assert_eq!(fs::read(root.join("new.mp4")).unwrap(), b"import");
+                assert_eq!(fs::read_dir(&src).unwrap().count(), 1);
+                assert_eq!(fs::read(src.join("clip_av1.mp4")).unwrap(), b"source");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and FFprobe"]
+    fn pipeline_filters_nested_inputs_before_compression_and_leaves_exports_alone() {
+        for target in ["day", "day/exports", "exports", ""] {
+            let dir = directory();
+            let root = dir.path();
+            let mp4 = root.join("MP4");
+            let src = mp4.join("day/source");
+            let out = if target.is_empty() {
+                src.clone()
+            } else {
+                mp4.join(target)
+            };
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(&out).unwrap();
+            let file = src.join("clip.mp4");
+            sample(&file, &["-c:v", "mpeg4"]);
+            let original = fs::read(&file).unwrap();
+            if src != out {
+                fs::write(out.join("export.mp4"), b"not an input").unwrap();
+            }
+            let (tx, rx) = mpsc::channel();
+            let run = |dry| {
+                full_pipeline(
+                    root,
+                    &encoder(),
+                    dry,
+                    true,
+                    "non_av1",
+                    Some(&src),
+                    Some(&out),
+                    Some(&out),
+                    Some(out.join("catalog.b3")),
+                    &tx,
+                    &Arc::default(),
+                )
+            };
+            run(true).unwrap();
+            assert!(rx
+                .try_iter()
+                .any(|msg| matches!(msg,UiMessage::Log(line) if line.contains("quarantined=1"))));
+            assert!(file.exists());
+            assert!(!mp4.join(sorted_dirs::LOW).exists());
+            run(false).unwrap();
+            assert!(!file.exists());
+            assert_eq!(
+                fs::read(mp4.join(sorted_dirs::LOW).join("clip.mp4")).unwrap(),
+                original
+            );
+            assert!(!out.join("clip_av1.mp4").exists());
+            if src != out {
+                assert_eq!(fs::read(out.join("export.mp4")).unwrap(), b"not an input");
+            }
+        }
     }
 
     #[test]

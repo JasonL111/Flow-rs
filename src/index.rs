@@ -435,6 +435,14 @@ pub fn sync_blake3_index(
             total: files.len() as u32,
             detail: name.clone(),
         });
+        // Check read access even for known paths and previews. Keep only
+        // this iteration's source open and reuse it for any new digest.
+        let source = Source::open(&scan_root.join(name))?;
+        if Stamp::from(source.metadata()) != *stamp {
+            return Err(FlowError::Other(format!(
+                "file changed during scan: {name}"
+            )));
+        }
         // The baseline deliberately retains old hashes, including changed
         // and missing files. Only an external b3sum -c verifies the data.
         if entries.contains_key(name) {
@@ -443,12 +451,6 @@ pub fn sync_blake3_index(
         if dry_run {
             let _ = tx.send(UiMessage::Log(format!("  would index: {name}")));
         } else {
-            let source = Source::open(&scan_root.join(name))?;
-            if Stamp::from(source.metadata()) != *stamp {
-                return Err(FlowError::Other(format!(
-                    "file changed during scan: {name}"
-                )));
-            }
             entries.insert(name.clone(), hash_file(&source, cancel)?);
         }
         added += 1;
@@ -474,7 +476,7 @@ pub fn sync_blake3_index(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn tempdir() -> tempfile::TempDir {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
@@ -563,6 +565,60 @@ mod tests {
         fs::write(root.join("bad\nname.mp4"), b"x").unwrap();
         assert!(sync(root, &index, false).is_err());
         assert_eq!(fs::read_to_string(&index).unwrap(), original);
+    }
+
+    #[test]
+    fn unreadable_known_and_new_files_stop_preview_and_live_without_publication() {
+        if rustix::process::geteuid().is_root() {
+            // Root can still open mode-000 files.
+            return;
+        }
+        let dir = tempdir();
+        let root = dir.path();
+        let index = root.join("test.b3");
+        let previous = format!("{}  clip.mp4\n", "a".repeat(64));
+        fs::write(&index, &previous).unwrap();
+        let entries = Entries::from([
+            ("clip.mp4".into(), "a".repeat(64)),
+            ("other.mp4".into(), "b".repeat(64)),
+        ]);
+        write_index(
+            &index,
+            Some(&Source::open(&index).unwrap()),
+            &entries,
+            root_id(root).unwrap(),
+            &AtomicBool::default(),
+        )
+        .unwrap();
+        let baseline = fs::read(&index).unwrap();
+        let recovery = root.join(".flow-recovery");
+        let saved = fs::read_dir(&recovery)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("test.b3");
+        for name in ["clip.mp4", "other.mp4", "new.mp4"] {
+            fs::write(root.join(name), b"media").unwrap();
+        }
+        for name in ["clip.mp4", "new.mp4"] {
+            let path = root.join(name);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                fs::File::open(&path).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            for dry in [true, false] {
+                let error = sync(root, &index, dry).unwrap_err();
+                assert!(error.to_string().contains(name), "{error}");
+                assert_eq!(fs::read(&index).unwrap(), baseline);
+                assert_eq!(fs::read_dir(&recovery).unwrap().count(), 1);
+                assert_eq!(fs::read_to_string(&saved).unwrap(), previous);
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(sync(root, &index, true).unwrap(), 3);
     }
 
     #[test]
