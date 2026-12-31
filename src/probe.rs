@@ -26,6 +26,9 @@ pub struct Stream {
     pub width: u32,
     pub height: u32,
     pix_fmt: String,
+    channels: Option<u32>,
+    channel_layout: Option<String>,
+    sample_rate: Value,
     pub color_primaries: Option<String>,
     pub color_transfer: Option<String>,
     pub color_space: Option<String>,
@@ -89,6 +92,10 @@ impl Stream {
             && self.codec_type == other.codec_type
             && self.codec_name == other.codec_name
             && self.duration_matches(other)
+            && (self.codec_type != "audio"
+                || (self.channels == other.channels
+                    && self.sample_rate == other.sample_rate
+                    && self.channel_layout == other.channel_layout))
             && self.tags == other.tags
     }
 }
@@ -190,20 +197,25 @@ impl VideoInfo {
         let same_tracks = |a: &[Stream], b: &[Stream]| {
             a.len() == b.len() && a.iter().zip(b).all(|(s, d)| s.copied_track_matches(d))
         };
-        let (codec, width, height) = match kind {
-            OutputKind::Compress => ("av1", self.video.width, self.video.height),
-            OutputKind::Preview(w, h) => ("hevc", w, h),
+        // FFmpeg autorotates decoded frames during compression. A Fast
+        // Start remux must instead preserve both the coded size and angle.
+        let (codec, width, height, rotation) = match kind {
+            OutputKind::Compress => match self.video.rotation()? {
+                90 | 270 => ("av1", self.video.height, self.video.width, 0),
+                _ => ("av1", self.video.width, self.video.height, 0),
+            },
+            OutputKind::Preview(w, h) => ("hevc", w, h, 0),
             OutputKind::Remux => (
                 self.video.codec_name.as_str(),
                 self.video.width,
                 self.video.height,
+                self.video.rotation()?,
             ),
         };
         let size = (dst.video.width, dst.video.height);
-        let rotated = matches!(kind, OutputKind::Compress) && size == (height, width);
         if dst.video.codec_name != codec
-            || (matches!(kind, OutputKind::Preview(..)) && dst.video.rotation()? != 0)
-            || (size != (width, height) && !rotated)
+            || dst.video.rotation()? != rotation
+            || size != (width, height)
             || (!matches!(kind, OutputKind::Preview(..))
                 && !self.video.preserves_video_metadata(&dst.video))
             || !same_tracks(&self.audio, &dst.audio)
@@ -259,7 +271,7 @@ pub fn ffprobe_duration(file_path: &Path, cancel: &AtomicBool) -> Result<f64, Fl
 pub fn ffprobe_video_info(file_path: &Path, cancel: &AtomicBool) -> Result<VideoInfo, FlowError> {
     let out = probe(file_path, cancel, &[
         "-show_entries",
-        "format=duration,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,color_space,color_range,color_transfer,color_primaries,bit_rate,duration:stream_disposition=attached_pic:stream_tags=language,title,rotate:stream_side_data=side_data_type,rotation:chapter=start_time,end_time:chapter_tags=title",
+        "format=duration,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,color_space,color_range,color_transfer,color_primaries,bit_rate,duration,channels,channel_layout,sample_rate:stream_disposition=attached_pic:stream_tags=language,title,rotate:stream_side_data=side_data_type,rotation:chapter=start_time,end_time:chapter_tags=title",
         "-of", "json",
     ])?;
     parse_video_info(&out)
@@ -314,6 +326,59 @@ mod tests {
         assert!(!utils::verify_duration(1.0, 0.5));
         assert!(utils::verify_duration(4.0, 4.05));
         assert!(!utils::verify_duration(4.0, 4.11));
+    }
+
+    #[test]
+    fn compression_bakes_in_rotation_and_remux_preserves_it() {
+        for angle in [0, 90, 180, -90] {
+            let mut input = clip("h264", json!(4));
+            input["streams"][0]["side_data_list"] = json!([
+                {"side_data_type":"Display Matrix","rotation":angle}
+            ]);
+            let src = parse(&input).unwrap();
+            src.verify_output(&src, OutputKind::Remux).unwrap();
+            let mut rotated = parse(&input).unwrap();
+            rotated.video.side_data_list[0]["rotation"] = json!(angle + 90);
+            assert!(src.verify_output(&rotated, OutputKind::Remux).is_err());
+
+            let mut dst = parse(&clip("av1", json!(4))).unwrap();
+            if angle == 90 || angle == -90 {
+                std::mem::swap(&mut dst.video.width, &mut dst.video.height);
+            }
+            src.verify_output(&dst, OutputKind::Compress).unwrap();
+            std::mem::swap(&mut dst.video.width, &mut dst.video.height);
+            assert!(src.verify_output(&dst, OutputKind::Compress).is_err());
+            std::mem::swap(&mut dst.video.width, &mut dst.video.height);
+            dst.video.tags = json!({"rotate":"180"});
+            assert!(src.verify_output(&dst, OutputKind::Compress).is_err());
+        }
+    }
+
+    #[test]
+    fn copied_audio_must_preserve_channels_layout_and_rate() {
+        let mut input = clip("h264", json!(4));
+        input["streams"].as_array_mut().unwrap().push(json!({
+            "codec_type":"audio", "codec_name":"aac", "channels":6,
+            "channel_layout":"5.1", "sample_rate":"48000"
+        }));
+        let src = parse(&input).unwrap();
+        for (kind, codec) in [
+            (OutputKind::Remux, "h264"),
+            (OutputKind::Compress, "av1"),
+            (OutputKind::Preview(320, 180), "hevc"),
+        ] {
+            input["streams"][0]["codec_name"] = json!(codec);
+            src.verify_output(&parse(&input).unwrap(), kind).unwrap();
+            for (field, value) in [
+                ("channels", json!(2)),
+                ("sample_rate", json!("44100")),
+                ("channel_layout", json!("5.1(side)")),
+            ] {
+                let mut changed = input.clone();
+                changed["streams"][1][field] = value;
+                assert!(src.verify_output(&parse(&changed).unwrap(), kind).is_err());
+            }
+        }
     }
 
     #[test]

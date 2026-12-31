@@ -321,9 +321,17 @@ pub fn compress_all_mp4(
         check_cancel(cancel)?;
         match inspect_input(path, cancel) {
             Ok((metadata, info)) => {
+                // In-place applies to each input, including nested folders.
+                // Only a separately selected output flattens the source tree.
+                let target_dir = if source_dir == output_dir {
+                    path.parent()
+                        .ok_or_else(|| FlowError::Other("missing source directory".into()))?
+                } else {
+                    output_dir
+                };
                 let action = plan_compression(
                     path,
-                    output_dir,
+                    target_dir,
                     info,
                     encoder,
                     keep_original,
@@ -357,9 +365,9 @@ pub fn compress_all_mp4(
                 CompressionAction::Transfer(dest) => {
                     transfers.transfer(&source, path, &dest, keep_original)
                 }
-                CompressionAction::Encode(plan) => plan.run(
-                    &source, path, encoder, dry_run, output_dir, current, total, tx, cancel,
-                ),
+                CompressionAction::Encode(plan) => {
+                    plan.run(&source, path, encoder, dry_run, current, total, tx, cancel)
+                }
             }
         },
     )
@@ -587,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_companions_stop_before_a_partial_batch() {
+    fn nested_tagged_files_stay_in_place_but_conflict_in_a_shared_output() {
         let dir = directory();
         let root = dir.path();
         for sub in ["A", "B"] {
@@ -598,9 +606,18 @@ mod tests {
         let (tx, _) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         for dry in [true, false] {
+            let count =
+                compress_all_mp4(root, root, &encoder(), dry, false, "non_av1", &tx, &cancel);
+            assert_eq!(count.unwrap(), 0);
             let result =
                 compress_all_mp4(root, &out, &encoder(), dry, false, "non_av1", &tx, &cancel);
             assert!(result.is_err());
+        }
+        for sub in ["A", "B"] {
+            assert_eq!(
+                fs::read_to_string(root.join(sub).join("clip_av1.mp4")).unwrap(),
+                sub
+            );
         }
         assert!(!out.exists());
     }
@@ -649,6 +666,91 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libsvtav1 and FFprobe"]
+    fn nested_av1_moves_only_when_a_separate_output_is_selected() {
+        let dir = directory();
+        let root = dir.path();
+        let day = root.join("day1");
+        fs::create_dir(&day).unwrap();
+        let src = day.join("room_temp_test.mp4");
+        sample(&src, &["-c:v", "libsvtav1", "-preset", "12"]);
+        let before = fs::read(&src).unwrap();
+        let out = root.join("exports");
+        let (tx, _) = mpsc::channel();
+        let cancel = Arc::default();
+        let run = |output: &Path, dry| {
+            compress_all_mp4(
+                root,
+                output,
+                &encoder(),
+                dry,
+                false,
+                "non_av1",
+                &tx,
+                &cancel,
+            )
+            .unwrap()
+        };
+        for dry in [true, false] {
+            assert_eq!(run(root, dry), 0);
+            assert_eq!(fs::read(&src).unwrap(), before);
+            assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+        }
+        assert_eq!(
+            crate::preview::preview_all(root, &out, "/dev/dri/renderD128", true, &tx, &cancel)
+                .unwrap(),
+            1
+        );
+        assert_eq!(run(&out, true), 1);
+        assert!(!out.exists());
+        assert_eq!(fs::read(&src).unwrap(), before);
+        assert_eq!(run(&out, false), 1);
+        assert!(!src.exists());
+        assert_eq!(
+            fs::read(out.join("room_temp_test_av1.mp4")).unwrap(),
+            before
+        );
+        assert_eq!(run(&out, false), 0);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, libsvtav1 and FFprobe"]
+    fn recursive_in_place_encoding_keeps_same_named_companions_beside_their_sources() {
+        let dir = directory();
+        let root = dir.path();
+        let folders = [root.join("A"), root.join("B/day")];
+        for folder in &folders {
+            fs::create_dir_all(folder).unwrap();
+            sample(&folder.join("clip.mp4"), &["-c:v", "libx264"]);
+        }
+        let cfg = EncoderConfig::SvtAv1 {
+            preset: 12,
+            crf: 30,
+            cpu_limit: Some(1),
+            mp4_faststart: false,
+            size_keep_ratio: 0.0,
+        };
+        let (tx, _) = mpsc::channel();
+        let cancel = Arc::default();
+        let run =
+            |dry| compress_all_mp4(root, root, &cfg, dry, true, "non_av1", &tx, &cancel).unwrap();
+        assert_eq!(run(true), 2);
+        for folder in &folders {
+            assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+        }
+        assert_eq!(run(false), 2);
+        for folder in &folders {
+            assert_eq!(
+                fs::read(folder.join("clip_oth.mp4")).unwrap(),
+                fs::read(folder.join("clip.mp4")).unwrap()
+            );
+        }
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 0);
     }
 
     #[test]

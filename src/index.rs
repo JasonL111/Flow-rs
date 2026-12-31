@@ -146,21 +146,41 @@ fn load_index(path: &Path, cancel: &AtomicBool) -> Result<(Option<Source>, Entri
 // itself. The attribute travels with its inode across publication/recovery.
 // It is a guard against operator mistakes, not proof of authenticity.
 const SCAN_ROOT: &str = "user.flow.scan-root-v1";
-type RootId = [u8; 16];
+// Keep the existing device/inode attribute readable by older releases.
+// Linux can reuse that pair when an import directory is recreated. Store
+// its birth time separately, in little-endian nanoseconds since the epoch.
+const SCAN_BTIME: &str = "user.flow.scan-btime-v1";
+
+#[derive(Debug, PartialEq, Eq)]
+struct RootId {
+    dev_ino: [u8; 16],
+    birth: Option<u128>,
+}
+
+fn birth_ns(metadata: &Metadata) -> Option<u128> {
+    metadata
+        .created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .filter(|time| !time.is_zero())
+        .map(|time| time.as_nanos())
+}
 
 fn root_id(scan: &Path) -> Result<RootId, FlowError> {
     storage::validate_dir(scan)?;
     let metadata = fs::metadata(scan)?;
-    let mut bytes = [0; 16];
-    bytes[..8].copy_from_slice(&metadata.dev().to_le_bytes());
-    bytes[8..].copy_from_slice(&metadata.ino().to_le_bytes());
-    Ok(bytes)
+    let mut dev_ino = [0; 16];
+    dev_ino[..8].copy_from_slice(&metadata.dev().to_le_bytes());
+    dev_ino[8..].copy_from_slice(&metadata.ino().to_le_bytes());
+    let birth = birth_ns(&metadata);
+    Ok(RootId { dev_ino, birth })
 }
 
-fn bound_root(source: &Source) -> Result<Option<RootId>, FlowError> {
-    let mut id = [0; 16];
-    match fgetxattr(source.reader()?, SCAN_ROOT, &mut id[..]) {
-        Ok(16) => Ok(Some(id)),
+fn marker(file: &fs::File, key: &str) -> Result<Option<[u8; 16]>, FlowError> {
+    let mut bytes = [0; 16];
+    match fgetxattr(file, key, &mut bytes[..]) {
+        Ok(16) => Ok(Some(bytes)),
         Ok(_) => Err(FlowError::Other(
             "invalid index scan directory marker".into(),
         )),
@@ -169,20 +189,47 @@ fn bound_root(source: &Source) -> Result<Option<RootId>, FlowError> {
     }
 }
 
-fn verify_root(original: Option<&Source>, scan: &Path) -> Result<bool, FlowError> {
+fn bound_root(source: &Source) -> Result<Option<RootId>, FlowError> {
+    let file = source.reader()?;
+    let birth = marker(&file, SCAN_BTIME)?.map(u128::from_le_bytes);
+    match marker(&file, SCAN_ROOT)? {
+        Some(dev_ino) => Ok(Some(RootId { dev_ino, birth })),
+        None if birth.is_none() => Ok(None),
+        None => Err(FlowError::Other(
+            "incomplete index scan directory marker".into(),
+        )),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Binding {
+    Unmarked,
+    InodeOnly,
+    Matched,
+}
+
+fn verify_root(original: Option<&Source>, scan: &Path) -> Result<Binding, FlowError> {
     let Some(source) = original else {
-        return Ok(false);
+        return Ok(Binding::Unmarked);
     };
     let Some(expected) = bound_root(source)? else {
-        return Ok(false);
+        return Ok(Binding::Unmarked);
     };
-    if expected != root_id(scan)? {
+    let current = root_id(scan)?;
+    let generations = expected.birth.zip(current.birth);
+    if expected.dev_ino != current.dev_ino || generations.is_some_and(|(a, b)| a != b) {
         return Err(FlowError::Other(format!(
             "index belongs to a different scan directory; check {} or select a new .b3 file",
             scan.display()
         )));
     }
-    Ok(true)
+    // The filesystem may round creation times. This guard cannot distinguish
+    // reuse of the same inode within one tick of its creation clock.
+    Ok(if generations.is_some() {
+        Binding::Matched
+    } else {
+        Binding::InodeOnly
+    })
 }
 
 pub fn validate_target_for_scan(
@@ -290,8 +337,18 @@ fn write_index(
         }
         writer.flush()?;
     }
-    match fsetxattr(temp.writer(), SCAN_ROOT, &root, XattrFlags::empty()) {
-        Ok(()) | Err(Errno::NOTSUP) => (),
+    match fsetxattr(temp.writer(), SCAN_ROOT, &root.dev_ino, XattrFlags::empty()) {
+        Ok(()) => {
+            if let Some(birth) = root.birth {
+                fsetxattr(
+                    temp.writer(),
+                    SCAN_BTIME,
+                    &birth.to_le_bytes(),
+                    XattrFlags::empty(),
+                )?;
+            }
+        }
+        Err(Errno::NOTSUP) => (),
         Err(e) => return Err(e.into()),
     }
     check_cancel(cancel)?;
@@ -329,11 +386,12 @@ pub fn sync_blake3_index(
     };
     let (original, mut entries) = load_index(&path, cancel)?;
     let directory = root_id(scan_root)?;
-    let bound = verify_root(original.as_ref(), scan_root)?;
+    let binding = verify_root(original.as_ref(), scan_root)?;
     let files = scan(scan_root, cancel)?;
     // Only unmarked, entirely flat lists can be legacy basename-only
     // indexes. A modern root file and a nested namesake are distinct keys.
-    let potentially_flattened = !bound && !entries.keys().any(|key| key.contains('/'));
+    let potentially_flattened =
+        binding == Binding::Unmarked && !entries.keys().any(|key| key.contains('/'));
     if potentially_flattened {
         for name in files.keys() {
             check_cancel(cancel)?;
@@ -354,10 +412,20 @@ pub fn sync_blake3_index(
             "warning: retaining missing index entry: {name}"
         )));
     }
-    if !bound && missing > 0 && missing == entries.len() && !files.is_empty() {
-        return Err(FlowError::Other(
-            "no existing index entries match this directory; verify the scan root or select a new .b3 file".into(),
-        ));
+    // A common camera filename cannot identify an import directory. When
+    // the directory generation is unknown, refuse to combine missing names
+    // with new ones. Existing paths (including changed files) are never
+    // rehashed; additions alone and missing entries alone are still valid.
+    let overlap = entries.len() - missing;
+    if binding != Binding::Matched && missing > 0 && files.len() > overlap {
+        let reason = if overlap == 0 {
+            "no existing index entries match this directory"
+        } else {
+            "missing and new paths with no reliable scan directory marker"
+        };
+        return Err(FlowError::Other(format!(
+            "{reason}; verify the scan root or select a new .b3 file"
+        )));
     }
     let mut added = 0;
     for (i, (name, stamp)) in files.iter().enumerate() {
@@ -598,6 +666,71 @@ mod tests {
     }
 
     #[test]
+    fn partial_overlap_requires_a_directory_generation_before_adding_paths() {
+        for inode_only in [false, true] {
+            let dir = tempdir();
+            let root = dir.path();
+            let index = root.join("existing.b3");
+            let baseline = format!(
+                "{}  common.mp4\n{}  old.mp4\n",
+                "a".repeat(64),
+                "b".repeat(64)
+            );
+            if inode_only {
+                let cancel = AtomicBool::default();
+                let entries = parse_index(baseline.as_bytes(), &cancel).unwrap();
+                let mut legacy = root_id(root).unwrap();
+                legacy.birth = None;
+                write_index(&index, None, &entries, legacy, &cancel).unwrap();
+            } else {
+                fs::write(&index, &baseline).unwrap();
+            }
+            fs::write(root.join("common.mp4"), b"changed").unwrap();
+            assert_eq!(sync(root, &index, false).unwrap(), 2);
+            fs::write(root.join("new.mp4"), b"new").unwrap();
+            for dry in [true, false] {
+                let error = sync(root, &index, dry).unwrap_err();
+                assert!(error.to_string().contains("missing and new paths"));
+                assert_eq!(fs::read_to_string(&index).unwrap(), baseline);
+                assert!(!root.join(".flow-recovery").exists());
+            }
+            fs::write(root.join("old.mp4"), b"returned").unwrap();
+            assert_eq!(sync(root, &index, true).unwrap(), 3);
+        }
+    }
+
+    #[test]
+    fn reused_directory_inode_with_different_birth_time_is_not_the_same_root() {
+        let dir = tempdir();
+        let root = dir.path();
+        let index = root.join("existing.b3");
+        let mut previous = root_id(root).unwrap();
+        let Some(birth) = previous.birth else {
+            return;
+        };
+        // Simulate reuse without depending on filesystem allocation or clock resolution.
+        previous.birth = Some(birth - 1);
+        let cancel = AtomicBool::default();
+        let entries = Entries::from([("common.mp4".into(), "a".repeat(64))]);
+        write_index(&index, None, &entries, previous, &cancel).unwrap();
+        if bound_root(&Source::open(&index).unwrap())
+            .unwrap()
+            .is_none()
+        {
+            return;
+        }
+        let baseline = fs::read(&index).unwrap();
+        fs::write(root.join("common.mp4"), b"same name").unwrap();
+        fs::write(root.join("new.mp4"), b"new").unwrap();
+        assert!(validate_target_for_scan(&index, root, &cancel).is_err());
+        for dry in [true, false] {
+            let error = sync(root, &index, dry).unwrap_err();
+            assert!(error.to_string().contains("different scan directory"));
+            assert_eq!(fs::read(&index).unwrap(), baseline);
+        }
+    }
+
+    #[test]
     fn directory_binding_rejects_another_root_with_overlapping_names() {
         let dir = tempdir();
         let a = dir.path().join("a");
@@ -612,8 +745,8 @@ mod tests {
         write_index(&index, None, &entries, root_id(&a).unwrap(), &cancel).unwrap();
         let original = fs::read(&index).unwrap();
         let guard = Source::open(&index).unwrap();
-        let linked = bound_root(&guard).unwrap().is_some();
-        if !linked {
+        let linked = bound_root(&guard).unwrap();
+        if linked.is_none() {
             // Filesystems without user attributes retain the legacy fallback.
             assert!(matches!(
                 rustix::fs::fgetxattr(guard.reader().unwrap(), SCAN_ROOT, &mut [0u8; 16][..]),
@@ -621,6 +754,7 @@ mod tests {
             ));
             return;
         }
+        assert_eq!(linked, Some(root_id(&a).unwrap()));
         validate_target_for_scan(&index, &a, &cancel).unwrap();
         assert!(validate_target_for_scan(&index, &b, &cancel).is_err());
         fs::write(b.join("new.mp4"), b"new").unwrap();
@@ -631,6 +765,44 @@ mod tests {
                 .contains("different scan directory"));
         }
         assert_eq!(fs::read(&index).unwrap(), original);
+    }
+
+    #[test]
+    #[ignore = "requires b3sum"]
+    fn portable_index_keeps_changed_digest_when_adding_new_file() {
+        let dir = tempdir();
+        let root = dir.path();
+        let index = root.join("test.b3");
+        fs::write(root.join("clip.mp4"), b"original").unwrap();
+        assert_eq!(sync(root, &index, false).unwrap(), 1);
+        let baseline = fs::read(&index).unwrap();
+        fs::rename(&index, root.join("backup.b3")).unwrap();
+        fs::write(&index, &baseline).unwrap();
+        fs::write(root.join("clip.mp4"), b"changed").unwrap();
+        fs::write(root.join("new.mp4"), b"new").unwrap();
+        assert_eq!(sync(root, &index, true).unwrap(), 2);
+        assert_eq!(fs::read(&index).unwrap(), baseline);
+        assert_eq!(sync(root, &index, false).unwrap(), 2);
+        assert!(fs::read(&index).unwrap().starts_with(&baseline));
+        let saved = fs::read_dir(root.join(".flow-recovery"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(saved.path().join("test.b3")).unwrap(), baseline);
+        let check = Command::new(utils::b3sum_bin())
+            .current_dir(root)
+            .arg("-c")
+            .arg(&index)
+            .output()
+            .unwrap();
+        assert!(!check.status.success());
+        let messages = format!(
+            "{}{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr)
+        );
+        assert!(messages.contains("clip.mp4: FAILED") && messages.contains("new.mp4: OK"));
     }
 
     #[test]
@@ -703,10 +875,22 @@ mod tests {
         };
         assert_eq!(sync(root, &index, false).unwrap(), 3);
         assert!(check());
-        let (_, before) = load_index(&index, &AtomicBool::new(false)).unwrap();
+        let (original, before) = load_index(&index, &AtomicBool::new(false)).unwrap();
+        let baseline = fs::read(&index).unwrap();
+        let bound = bound_root(original.as_ref().unwrap()).unwrap();
+        let reliable = bound.and_then(|id| id.birth).is_some();
         fs::write(root.join("a/same.mp4"), b"changed").unwrap();
         fs::remove_file(root.join("b/same.mp4")).unwrap();
         fs::write(root.join("new.mp4"), b"new").unwrap();
+        if !reliable {
+            for dry in [true, false] {
+                let error = sync(root, &index, dry).unwrap_err();
+                assert!(error.to_string().contains("missing and new paths"));
+                assert_eq!(fs::read(&index).unwrap(), baseline);
+            }
+            assert!(!check());
+            return;
+        }
         assert_eq!(sync(root, &index, false).unwrap(), 4);
         let (_, after) = load_index(&index, &AtomicBool::new(false)).unwrap();
         for (name, value) in before {
