@@ -66,12 +66,21 @@ pub fn preview_all(
 /// Use the displayed orientation rather than the encoded frame dimensions.
 /// VAAPI frames do not consistently receive FFmpeg's software autorotation.
 fn preview_layout(video: &Stream) -> Result<(u32, u32, Option<&'static str>), FlowError> {
-    let rotation = video.rotation()?;
-    let (width, height, transpose) = match rotation {
-        90 => (video.height, video.width, Some("cclock")),
-        180 => (video.width, video.height, Some("reversal")),
-        270 => (video.height, video.width, Some("clock")),
-        _ => (video.width, video.height, None),
+    let (w, h) = video.display_aspect_ratio();
+    let (width, height, transpose) = match video.display_axes()? {
+        [1, 0, 0, 1] => (w, h, None),
+        [-1, 0, 0, 1] => (w, h, Some("hflip")),
+        [1, 0, 0, -1] => (w, h, Some("vflip")),
+        [-1, 0, 0, -1] => (w, h, Some("reversal")),
+        [0, -1, 1, 0] => (h, w, Some("cclock")),
+        [0, 1, -1, 0] => (h, w, Some("clock")),
+        [0, 1, 1, 0] => (h, w, Some("cclock_flip")),
+        [0, -1, -1, 0] => (h, w, Some("clock_flip")),
+        _ => {
+            return Err(FlowError::Other(
+                "non-orthogonal preview display matrix".into(),
+            ))
+        }
     };
     if height > width {
         Ok((1080, 1920, transpose))
@@ -211,12 +220,12 @@ fn preview_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::fs;
     use std::process::Command;
 
     #[test]
     fn preview_uses_display_rotation_before_scaling_without_a_gpu() {
-        use serde_json::json;
         for (degrees, expected) in [
             (0, (1920, 1080, None)),
             (90, (1080, 1920, Some("cclock"))),
@@ -226,9 +235,7 @@ mod tests {
             (-270, (1080, 1920, Some("cclock"))),
         ] {
             let video: Stream = serde_json::from_value(json!({
-                "width": 320, "height": 240, "tags": {"rotate":"180"},
-                "side_data_list": [{"side_data_type":"other"},
-                    {"side_data_type":"Display Matrix", "rotation":degrees}]
+                "width": 320, "height": 240, "tags": {"rotate":degrees.to_string()}
             }))
             .unwrap();
             assert_eq!(preview_layout(&video).unwrap(), expected);
@@ -246,6 +253,59 @@ mod tests {
         }))
         .unwrap();
         assert!(preview_layout(&invalid).is_err());
+    }
+
+    #[test]
+    fn preview_accounts_for_pixel_shape_before_rotation() {
+        for (sar, expected) in [
+            ("2:1", (1920, 1080)),
+            ("4:3", (1920, 1080)), // square display uses landscape
+            ("1:2", (1080, 1920)),
+            ("0:1", (1080, 1920)),
+            ("1:0", (1080, 1920)),
+            ("N/A", (1080, 1920)),
+            ("4294967295:1", (1920, 1080)),
+            ("4294967296:1", (1080, 1920)),
+        ] {
+            let video: Stream = serde_json::from_value(json!({
+                "width":240, "height":320, "sample_aspect_ratio":sar
+            }))
+            .unwrap();
+            let (width, height, _) = preview_layout(&video).unwrap();
+            assert_eq!((width, height), expected, "{sar}");
+        }
+        let rotated: Stream = serde_json::from_value(json!({
+            "width":240, "height":320, "sample_aspect_ratio":"2:1", "tags":{"rotate":"90"}
+        }))
+        .unwrap();
+        assert_eq!(
+            preview_layout(&rotated).unwrap(),
+            (1080, 1920, Some("cclock"))
+        );
+    }
+
+    #[test]
+    fn preview_rejects_ambiguous_matrices_and_honors_translation() {
+        let video = |text: &str| -> Stream {
+            serde_json::from_value(json!({
+                "width":320, "height":240, "tags":{"rotate":"90"},
+                "side_data_list":[{"side_data_type":"Display Matrix", "rotation":-180, "displaymatrix":text}]
+            })).unwrap()
+        };
+        let flipped = "00000000: -65536 0 0\n00000001: 0 65536 0\n00000002: 20971520 0 1073741824";
+        assert_eq!(
+            preview_layout(&video(flipped)).unwrap(),
+            (1920, 1080, Some("hflip"))
+        );
+        for matrix in [
+            "",
+            "00000000: -65536 0 0",
+            "00000000: 65536 65536 0\n00000001: 0 65536 0\n00000002: 0 0 1073741824",
+            "00000000: 65536 0 1\n00000001: 0 65536 0\n00000002: 0 0 1073741824",
+            "00000000: 46340 -46340 0\n00000001: 46340 46340 0\n00000002: 0 0 1073741824",
+        ] {
+            assert!(preview_layout(&video(matrix)).is_err(), "{matrix}");
+        }
     }
 
     #[test]
@@ -285,6 +345,82 @@ mod tests {
         let count = preview_all(&input, &out, "", true, &tx, &Arc::default()).unwrap();
         assert_eq!(count, 2);
         assert_eq!(rx.try_iter().filter(|m| matches!(m,UiMessage::Log(s) if s.starts_with("would preview:") && s.contains("(1080x1920,"))).count(), 2);
+        assert!(!out.exists());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg display transform options and FFprobe, no GPU"]
+    fn anamorphic_previews_distinguish_mirrors_from_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("clips");
+        let out = dir.path().join("previews");
+        fs::create_dir(&input).unwrap();
+        let source = input.join("wide.mp4");
+        assert!(Command::new(utils::ffmpeg_bin())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=240x320:rate=2:duration=2",
+                "-vf",
+                "setsar=2/1",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let cancel = Arc::new(AtomicBool::default());
+        for (name, degrees, flags, expected) in [
+            ("horizontal", "0", &["-display_hflip"][..], "hflip"),
+            ("vertical", "0", &["-display_vflip"][..], "vflip"),
+            ("upside", "180", &[][..], "reversal"),
+            ("portrait", "90", &[][..], "cclock"),
+            ("right", "90", &["-display_hflip"][..], "clock_flip"),
+            ("left", "90", &["-display_vflip"][..], "cclock_flip"),
+        ] {
+            let path = input.join(format!("{name}.mp4"));
+            assert!(Command::new(utils::ffmpeg_bin())
+                .args(["-v", "error", "-display_rotation:v:0", degrees])
+                .args(flags)
+                .arg("-i")
+                .arg(&source)
+                .args(["-c", "copy"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+            let info = ffprobe_video_info(&path, &cancel).unwrap();
+            let (width, height, operation) = preview_layout(&info.video).unwrap();
+            assert_eq!(operation, Some(expected), "{name}");
+            assert_eq!(
+                (width, height),
+                if degrees == "90" {
+                    (1080, 1920)
+                } else {
+                    (1920, 1080)
+                }
+            );
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert_eq!(
+            preview_all(&input, &out, "", true, &tx, &cancel).unwrap(),
+            7
+        );
+        let logs: Vec<_> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                UiMessage::Log(s) if s.starts_with("would preview:") => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert!(logs.iter().any(|s| s.contains("wide_tiny.mp4 (1920x1080,")));
+        assert!(logs
+            .iter()
+            .any(|s| s.contains("portrait_tiny.mp4 (1080x1920,")));
         assert!(!out.exists());
     }
 
