@@ -29,19 +29,21 @@ Flow looks in `/usr/bin` and `/usr/local/bin`. It also checks the Cargo bin dire
 
 ### 1. System dependencies
 
+Wayland client-side window titles use Crossfont with Fontconfig and FreeType. Install the development packages and at least one system font. X11, Wayland and AccessKit support remain enabled.
+
 **Ubuntu / Debian**
 
 ```bash
 sudo apt update
 sudo apt install -y build-essential git libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev \
-  libgl-dev libclang-dev pkg-config ffmpeg
+  libgl-dev libclang-dev pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core ffmpeg
 ```
 
 **Fedora**
 
 ```bash
 sudo dnf install -y gcc git libXi-devel libXcursor-devel libXrandr-devel libXinerama-devel \
-  mesa-libGL-devel clang-devel pkgconf-pkg-config ffmpeg
+  mesa-libGL-devel clang-devel pkgconf-pkg-config fontconfig-devel freetype-devel dejavu-sans-fonts ffmpeg
 ```
 
 ### 2. Rust toolchain
