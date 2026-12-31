@@ -35,14 +35,14 @@ Wayland client-side window titles use Crossfont with Fontconfig and FreeType. In
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential git libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+sudo apt install -y build-essential git libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libxkbcommon-x11-0 \
   libgl-dev libclang-dev pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core ffmpeg
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install -y gcc git libXi-devel libXcursor-devel libXrandr-devel libXinerama-devel \
+sudo dnf install -y gcc git libXi-devel libXcursor-devel libXrandr-devel libXinerama-devel libxkbcommon-x11 \
   mesa-libGL-devel clang-devel pkgconf-pkg-config fontconfig-devel freetype-devel dejavu-sans-fonts ffmpeg
 ```
 

@@ -21,7 +21,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg b3sum libxkbcommon-dev libwayland-dev \
             pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core \
-            xvfb xauth dbus-daemon at-spi2-core python3-gi libgl1-mesa-dri libegl1
+            xvfb xauth dbus-daemon at-spi2-core python3-gi libxkbcommon-x11-0 \
+            libx11-xcb1 libxcursor1 libxi6 libxrandr2 libgl1-mesa-dri libegl1 libgl1
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           ffmpeg -version
           ffprobe -version

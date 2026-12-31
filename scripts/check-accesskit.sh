@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Debian/Ubuntu: xvfb xauth dbus-daemon at-spi2-core python3-gi libgl1-mesa-dri libegl1
+# Debian/Ubuntu test packages in addition to the normal build dependencies:
+# xvfb xauth dbus-daemon at-spi2-core python3-gi libxkbcommon-x11-0
+# libx11-xcb1 libxcursor1 libxi6 libxrandr2 libgl1-mesa-dri libegl1 libgl1
 set -euo pipefail
 probe=$(realpath "$(dirname "$0")/check-accesskit.py")
 flow=$(realpath "${1:-target/debug/flow}")
