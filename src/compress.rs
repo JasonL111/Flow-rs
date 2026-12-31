@@ -417,7 +417,6 @@ impl CompressionPlan {
         file_path: &Path,
         encoder: &EncoderConfig,
         dry_run: bool,
-        output_dir: &Path,
         file_index: u32,
         file_total: u32,
         tx: &Sender<UiMessage>,
@@ -464,6 +463,10 @@ impl CompressionPlan {
         }
 
         check_cancel(cancel)?;
+        // Stage beside the preflighted destination, even in nested folders.
+        let output_dir = dest
+            .parent()
+            .ok_or_else(|| FlowError::Other("missing output directory".into()))?;
         storage::ensure_dir(output_dir)?;
         let temp = storage::temp_file(output_dir, ".mp4")?;
         let mut cmd = build_compress_cmd(&input, encoder, info, &temp, faststart)?;
@@ -568,7 +571,7 @@ pub fn compress_opened_mp4(
         &mut HashSet::new(),
     )?
     .run(
-        source, file_path, encoder, dry_run, output_dir, file_index, file_total, tx, cancel,
+        source, file_path, encoder, dry_run, file_index, file_total, tx, cancel,
     )
 }
 

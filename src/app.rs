@@ -598,7 +598,7 @@ impl FlowApp {
             ui.label("Existing hashes stay unchanged. Use b3sum -c separately to detect changes.");
         }
         if req.save_report {
-            ui.label("Logs in .flow-reports may include file names. Delete them after review.");
+            ui.label("Logs in .flow-reports include paths relative to Root and may contain file names. Delete them after review.");
         }
     }
 
@@ -1285,6 +1285,14 @@ mod tests {
         FlowApp::execute(app.prepare()?, &tx, &Arc::default())
     }
 
+    fn read_report(root: &Path) -> String {
+        let mut reports = fs::read_dir(root.join(".flow-reports")).unwrap();
+        let entry = reports.next().unwrap().unwrap();
+        assert!(reports.next().is_none());
+        assert_eq!(entry.metadata().unwrap().mode() & 0o077, 0);
+        fs::read_to_string(entry.path()).unwrap()
+    }
+
     #[test]
     fn headless_ui_renders_settings_and_live_plan_without_starting_work() {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -1395,6 +1403,7 @@ mod tests {
         wait_for_dry_run(&mut app);
         assert_eq!(fs::read_to_string(&index).unwrap(), first);
         app.dry_run = false;
+        app.save_report = true;
         app.on_run_clicked();
         app.show_index_dialog = false;
         app.start_action();
@@ -1402,6 +1411,10 @@ mod tests {
         assert_eq!(request.index_scan_root.as_deref(), Some(root));
         let (tx, _rx) = channel();
         FlowApp::execute(request, &tx, &Arc::default()).unwrap();
+        let log = read_report(root);
+        assert!(log.contains(r#"index_scan=".""#), "{log}");
+        assert!(log.contains(r#"index_file="./catalog.b3""#), "{log}");
+        assert!(!log.contains(&app.root), "{log}");
         let catalog = fs::read_to_string(&index).unwrap();
         assert!(catalog.contains(&first) && catalog.contains("  MP4_C/new.txt\n"));
         let result = Command::new(utils::b3sum_bin())
@@ -1504,6 +1517,55 @@ mod tests {
     }
 
     #[test]
+    fn report_keeps_sibling_paths_distinct_without_exposing_the_root() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = dir.path().join("job");
+        let input = dir.path().join("job-input");
+        let output = dir.path().join("job output");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("clip_av1.mp4"), b"already tagged").unwrap();
+        let mut app = selected(&root, AppAction::Compress);
+        app.compress_source = input.display().to_string();
+        app.compress_output = output.display().to_string();
+        app.dry_run = false;
+        app.save_report = true;
+        let (tx, rx) = channel();
+        FlowApp::execute(app.prepare().unwrap(), &tx, &Arc::default()).unwrap();
+        assert!(output.join("clip_av1.mp4").exists());
+        assert!(rx.try_iter().any(|m| matches!(m, UiMessage::Log(line)
+            if line.starts_with("copied: ") && line.contains(&app.compress_source) && line.contains(&app.compress_output))));
+        let log = read_report(&root);
+        assert!(
+            log.contains("copied: ../job-input/clip_av1.mp4 -> ../job output/clip_av1.mp4"),
+            "{log}"
+        );
+        assert!(!log.contains(dir.path().to_str().unwrap()), "{log}");
+    }
+
+    #[test]
+    fn index_report_identifies_scan_and_manifest_even_on_failure() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = dir.path().join("job");
+        fs::create_dir(&root).unwrap();
+        let mut app = selected(&root, AppAction::Index);
+        app.standalone_index.scan = dir.path().join("job-missing").display().to_string();
+        app.standalone_index.file = root.join("catalog/custom.b3").display().to_string();
+        app.dry_run = false;
+        app.save_report = true;
+        assert!(execute(&app).is_err());
+        let log = read_report(&root);
+        assert!(log.contains(r#"index_scan="../job-missing""#), "{log}");
+        assert!(log.contains(r#"index_file="./catalog/custom.b3""#), "{log}");
+        assert!(
+            log.lines()
+                .any(|line| line.starts_with("result=\"failed") && line.contains("../job-missing")),
+            "{log}"
+        );
+        assert!(!log.contains(dir.path().to_str().unwrap()), "{log}");
+    }
+
+    #[test]
     fn optional_report_is_private_skipped_during_dry_run_and_records_failure() {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut app = selected(dir.path(), AppAction::Sort);
@@ -1516,9 +1578,7 @@ mod tests {
         app.dry_run = false;
         fs::write(dir.path().join("MP4"), b"conflicting file").unwrap();
         assert!(execute(&app).is_err());
-        let entry = fs::read_dir(&reports).unwrap().next().unwrap().unwrap();
-        assert_eq!(entry.metadata().unwrap().mode() & 0o077, 0);
-        let log = fs::read_to_string(entry.path()).unwrap();
+        let log = read_report(dir.path());
         assert!(
             log.contains("action=Sort") && log.contains("failed") && !log.contains(&app.root),
             "{log}"

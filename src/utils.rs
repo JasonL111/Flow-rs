@@ -302,12 +302,9 @@ pub(crate) fn iter_files(
         if ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("b3") {
             continue;
         }
-        if scope == Scan::Compress
-            && (!ext.eq_ignore_ascii_case("mp4")
-                || path
-                    .file_stem()
-                    .is_some_and(|s| s.to_string_lossy().contains("_temp_")))
-        {
+        // Staged files start with .flow_temp_ and were skipped as hidden
+        // entries above. Ordinary media names can contain "_temp_".
+        if scope == Scan::Compress && !ext.eq_ignore_ascii_case("mp4") {
             continue;
         }
         if path.to_str().is_none() {
@@ -520,6 +517,8 @@ mod tests {
         }
         for f in [
             "a.mp4",
+            ".flow_temp_123.mp4",
+            "sub/room_temp_test.MP4",
             "sub/b.mkv",
             "MP4/c.mp4",
             "note.log",
@@ -536,9 +535,23 @@ mod tests {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let out = root.join("out");
         let files = iter_files(root, Scan::Sort, &[&out], &cancel).unwrap();
-        assert_eq!(files, [root.join("a.mp4"), root.join("sub/b.mkv")]);
+        assert_eq!(
+            files,
+            [
+                root.join("a.mp4"),
+                root.join("sub/b.mkv"),
+                root.join("sub/room_temp_test.MP4")
+            ]
+        );
         let mp4 = iter_files(root, Scan::Compress, &[&out], &cancel).unwrap();
-        assert_eq!(mp4, [root.join("MP4/c.mp4"), root.join("a.mp4")]);
+        assert_eq!(
+            mp4,
+            [
+                root.join("MP4/c.mp4"),
+                root.join("a.mp4"),
+                root.join("sub/room_temp_test.MP4")
+            ]
+        );
         fs::create_dir(root.join(".git")).unwrap();
         assert!(iter_files(root, Scan::Sort, &[], &cancel).is_err());
     }
