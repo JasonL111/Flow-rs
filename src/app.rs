@@ -1544,6 +1544,31 @@ mod tests {
     }
 
     #[test]
+    fn report_distinguishes_a_root_from_a_filename_with_the_same_prefix() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = dir.path().join("day");
+        fs::create_dir(&root).unwrap();
+        let names = ["day 01_av1.mp4", "day,02_av1.mp4", "day:03_av1.mp4"];
+        for name in names {
+            fs::write(dir.path().join(name), b"already tagged").unwrap();
+        }
+        let mut app = selected(&root, AppAction::Compress);
+        app.compress_source = dir.path().display().to_string();
+        app.compress_output = root.display().to_string();
+        app.dry_run = false;
+        app.save_report = true;
+        execute(&app).unwrap();
+        let log = read_report(&root);
+        for name in names {
+            assert!(root.join(name).exists());
+            assert!(
+                log.contains(&format!("copied: ../{name} -> ./{name}")),
+                "{log}"
+            );
+        }
+    }
+
+    #[test]
     fn index_report_identifies_scan_and_manifest_even_on_failure() {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = dir.path().join("job");

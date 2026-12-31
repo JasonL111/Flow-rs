@@ -42,16 +42,25 @@ fn report_line(line: &str, paths: &[(String, String)]) -> String {
         {
             continue;
         }
+        // A space or punctuation may belong to a sibling's filename.
+        // Prefer an actual directory boundary to a guessed end of text.
+        let mut matched = None;
         for (path, label) in paths {
             let Some(rest) = line[start..].strip_prefix(path) else {
                 continue;
             };
-            if rest.is_empty() || rest.starts_with(['/', ':', ' ', ')', '"', '\'', ',']) {
-                out.push_str(&line[cursor..start]);
-                out.push_str(label);
-                cursor = start + path.len();
+            if rest.is_empty() || rest.starts_with('/') {
+                matched = Some((path, label));
                 break;
             }
+            if matched.is_none() && rest.starts_with([':', ' ', ')', '"', '\'', ',']) {
+                matched = Some((path, label));
+            }
+        }
+        if let Some((path, label)) = matched {
+            out.push_str(&line[cursor..start]);
+            out.push_str(label);
+            cursor = start + path.len();
         }
     }
     out.push_str(&line[cursor..]);
