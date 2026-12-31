@@ -87,6 +87,8 @@ Full Pipeline 不允许将分类根目录用作与来源不同的压缩输出目
 | **Size keep ratio** | 默认仅接受小于原件体积 90% 的 AV1 文件。未达标时保留原始内容，另存副本时使用 `_oth` 后缀 |
 | **Fast Start MP4** | 将 `moov` 原子移至文件头部。压缩比未达标时尝试用 `qt-faststart` 重封装。失败时记录警告，并以 `_qtfail` 后缀保留原始内容 |
 
+SVT-AV1 和 VAAPI 均输出 4:2:0。对于识别出的 10、12、14、16 位素材，Flow 以 10 位编码，并在发布前核对输出格式。其他输入沿用 8 位路径。VAAPI 的 10 位路径需要设备支持 P010 和 10 位 AV1 编码。如果还需要更高位深或 4:2:2、4:4:4 色度采样，请保留原片。
+
 `non_av1` 模式可以直接复制或移动已有 AV1 和带 `_av1`、`_oth` 或 `_qtfail` 后缀的文件。`hevc_only` 模式会原地跳过这些文件。已启用 Fast Start 的原片在压缩比未达标时无需再重封装，已有的回退副本也会跳过。已有副本和预览可能按文件名跳过，请自行核实其内容。预览目标码率为源码率的 1/20，最低 300 kb/s。最大码率取源码率的 1/6 与目标码率中的较大值。
 
 预览根据像素宽高比、旋转和镜像信息选择横屏或竖屏。像素宽高比未知时按方形像素处理。带旋转或镜像的输入需要支持 `-display_rotation` 的 FFmpeg 和支持相应 `transpose_vaapi` 操作的驱动。显示矩阵不完整或含不支持的变换时，预览会报告错误。
@@ -130,7 +132,7 @@ cargo test --locked
 # 使用独立的 Xvfb 和 D-Bus 会话测试 Linux 无障碍功能
 cargo build --locked
 bash scripts/check-accesskit.sh target/debug/flow
-# 需要 b3sum、FFprobe 和支持 libx264、libsvtav1 的 FFmpeg
+# 需要 b3sum、FFprobe 和支持 libx264、libopenjpeg、libsvtav1 的 FFmpeg
 cargo test --locked -- --include-ignored --skip preview_all_encodes_landscape_and_portrait
 # 需要 /dev/dri/renderD128 上的兼容 VAAPI 设备
 cargo test --locked preview_all_encodes_landscape_and_portrait -- --ignored

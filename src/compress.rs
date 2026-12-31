@@ -136,7 +136,7 @@ fn build_compress_cmd(
             max_bitrate,
             ..
         } => {
-            let filter = if video.is_10bit() {
+            let filter = if video.av1_uses_10bit() {
                 "format=p010,hwupload"
             } else {
                 "format=nv12,hwupload"
@@ -156,7 +156,7 @@ fn build_compress_cmd(
             .args(["-quality", "1"]);
         }
         EncoderConfig::SvtAv1 { preset, crf, .. } => {
-            let format = if video.is_10bit() {
+            let format = if video.av1_uses_10bit() {
                 "yuv420p10le"
             } else {
                 "yuv420p"
@@ -649,6 +649,70 @@ mod tests {
         assert!(commit_output(staged(dir.path()), &source, &src, true, false, &cancel).is_err());
         assert_eq!(fs::read(src).unwrap(), b"updated during encoding");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libopenjpeg, libsvtav1 and FFprobe"]
+    fn high_depth_mp4_uses_p010_and_encodes_to_ten_bit_av1() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let hw = EncoderConfig::Vaapi {
+            device: "/dev/dri/renderD128".into(),
+            target_bitrate: 5.0,
+            max_bitrate: 10.0,
+            mp4_faststart: false,
+            size_keep_ratio: 0.9,
+        };
+        let sw = EncoderConfig::SvtAv1 {
+            preset: 8,
+            crf: 30,
+            cpu_limit: Some(1),
+            mp4_faststart: false,
+            size_keep_ratio: 0.9,
+        };
+        for pix in ["yuv420p12le", "yuv444p16le"] {
+            let src = dir.path().join(format!("{pix}.mp4"));
+            let dst = compressed_companion_path(&src, dir.path());
+            // JPEG 2000 can carry both source depths in real MP4 files.
+            assert!(Command::new(utils::ffmpeg_bin())
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=320x240:rate=12:duration=1",
+                    "-pix_fmt",
+                    pix,
+                    "-c:v",
+                    "libopenjpeg"
+                ])
+                .arg(&src)
+                .status()
+                .unwrap()
+                .success());
+            let info = ffprobe_video_info(&src, &cancel).unwrap();
+            assert_eq!(info.video.pix_fmt, pix);
+            let cmd = build_compress_cmd(&src, &hw, &info, &dst, false).unwrap();
+            assert!(cmd.get_args().any(|arg| arg == "format=p010,hwupload"));
+            assert!(compress_opened_mp4(
+                &Source::open(&src).unwrap(),
+                &src,
+                &sw,
+                false,
+                dir.path(),
+                true,
+                1,
+                1,
+                &tx,
+                &cancel
+            )
+            .unwrap());
+            let output = ffprobe_video_info(&dst, &cancel).unwrap();
+            assert_eq!(output.video.codec_name, "av1");
+            assert_eq!(output.video.pix_fmt, "yuv420p10le");
+        }
     }
 
     #[test]
