@@ -23,7 +23,7 @@ pub const TINY_TAG: &str = "_tiny";
 pub fn sanitize_cli_path(path: &Path) -> PathBuf {
     let s = path.as_os_str().to_string_lossy();
     if s.starts_with('-') {
-        PathBuf::from(format!("./{}", s))
+        Path::new(".").join(path)
     } else {
         path.to_path_buf()
     }
@@ -72,48 +72,46 @@ pub fn is_forbidden_path(path: &Path) -> bool {
     false
 }
 
-pub const FFMPEG_BIN: &str = "/usr/bin/ffmpeg";
-pub const FFPROBE_BIN: &str = "/usr/bin/ffprobe";
-pub const B3SUM_BIN: &str = "/usr/bin/b3sum";
-pub const QT_FASTSTART_BIN: &str = "/usr/bin/qt-faststart";
-
-use std::sync::OnceLock;
-
-fn resolve_bin(preferred: &str, local: &str, cmd: &str) -> String {
-    if std::path::Path::new(preferred).is_file() {
-        return preferred.to_string();
+// Never execute a program from the media tree or the caller's search path.
+fn system_bin(preferred: &'static str, local: &'static str) -> &'static str {
+    if Path::new(preferred).is_file() || !Path::new(local).is_file() {
+        preferred
+    } else {
+        local
     }
-    if std::path::Path::new(local).is_file() {
-        return local.to_string();
-    }
-    cmd.to_string()
 }
 
-static FFMPEG_PATH: OnceLock<String> = OnceLock::new();
-static FFPROBE_PATH: OnceLock<String> = OnceLock::new();
-static B3SUM_PATH: OnceLock<String> = OnceLock::new();
-static QT_FASTSTART_PATH: OnceLock<String> = OnceLock::new();
-
 pub fn ffmpeg_bin() -> &'static str {
-    FFMPEG_PATH.get_or_init(|| resolve_bin(FFMPEG_BIN, "/usr/local/bin/ffmpeg", "ffmpeg"))
+    system_bin("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg")
 }
 
 pub fn ffprobe_bin() -> &'static str {
-    FFPROBE_PATH.get_or_init(|| resolve_bin(FFPROBE_BIN, "/usr/local/bin/ffprobe", "ffprobe"))
+    system_bin("/usr/bin/ffprobe", "/usr/local/bin/ffprobe")
 }
 
 pub fn b3sum_bin() -> &'static str {
-    B3SUM_PATH.get_or_init(|| resolve_bin(B3SUM_BIN, "/usr/local/bin/b3sum", "b3sum"))
+    static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let system = system_bin("/usr/bin/b3sum", "/usr/local/bin/b3sum");
+        if !Path::new(system).is_file() {
+            let home = std::env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|d| PathBuf::from(d).join(".cargo")));
+            if let Some(bin) = home
+                .map(|d| d.join("bin/b3sum"))
+                .filter(|p| p.is_absolute() && p.is_file())
+            {
+                if let Some(bin) = bin.to_str() {
+                    return bin.to_owned();
+                }
+            }
+        }
+        system.to_owned()
+    })
 }
 
 pub fn qt_faststart_bin() -> &'static str {
-    QT_FASTSTART_PATH.get_or_init(|| {
-        resolve_bin(
-            QT_FASTSTART_BIN,
-            "/usr/local/bin/qt-faststart",
-            "qt-faststart",
-        )
-    })
+    system_bin("/usr/bin/qt-faststart", "/usr/local/bin/qt-faststart")
 }
 
 pub const FORBIDDEN_ROOTS: &[&str] = &[
@@ -121,7 +119,7 @@ pub const FORBIDDEN_ROOTS: &[&str] = &[
     "/var", "/tmp", "/snap",
 ];
 
-const SKIP_FILES: &[&str] = &[
+pub(crate) const SKIP_FILES: &[&str] = &[
     INDEX_NAME,
     "album_tui.py",
     "webui.py",
@@ -153,45 +151,14 @@ pub fn tiny_companion_path(source: &Path, output_dir: &Path) -> PathBuf {
     output_dir.join(format!("{}{}.{}", stem, TINY_TAG, ext))
 }
 
-pub(crate) fn restore_timestamps(path: &Path, atime_ns: i64, mtime_ns: i64) {
-    let atime = filetime::FileTime::from_unix_time(
-        atime_ns / 1_000_000_000,
-        (atime_ns % 1_000_000_000) as u32,
-    );
-    let mtime = filetime::FileTime::from_unix_time(
-        mtime_ns / 1_000_000_000,
-        (mtime_ns % 1_000_000_000) as u32,
-    );
-    filetime::set_file_times(path, atime, mtime).ok();
-}
-
-pub(crate) fn verify_duration(src_duration: Option<f64>, dst: &Path) -> (bool, Option<f64>) {
-    let Some(src_dur) = src_duration else {
-        return (true, None);
-    };
-    if src_dur <= 0.0 {
-        return (true, None);
+/// Container and stream durations can differ slightly after muxing. Bound the
+/// tolerance for short clips as well as long recordings. Unknowns fail closed.
+pub(crate) fn verify_duration(src: f64, dst: f64) -> bool {
+    if !src.is_finite() || !dst.is_finite() || src <= 0.0 || dst <= 0.0 {
+        return false;
     }
-
-    let Some(dst_dur) = crate::probe::ffprobe_duration(dst) else {
-        return (false, None);
-    };
-    if dst_dur <= 0.0 {
-        return (false, None);
-    }
-
-    let drift = (src_dur - dst_dur).abs();
-    let allowed = 2.0f64.max(src_dur * 0.02);
-    (drift <= allowed, Some(dst_dur))
-}
-
-pub(crate) fn ffmpeg_total_us(duration: Option<f64>) -> u64 {
-    if let Some(d) = duration {
-        if d > 0.0 {
-            return (d * 1_000_000.0) as u64;
-        }
-    }
-    0
+    let allowed = (src * 0.02).clamp(0.1, 2.0).min(src * 0.1);
+    (src - dst).abs() <= allowed
 }
 
 pub fn is_compressed_output(file_path: &Path) -> bool {
@@ -204,21 +171,37 @@ pub fn is_compressed_output(file_path: &Path) -> bool {
         || stem.ends_with(QTF_FAIL_TAG)
 }
 
-pub fn resolve_path(path_str: &str) -> PathBuf {
-    let path_str = if path_str.starts_with("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            path_str.replacen("~", &home, 1)
-        } else {
-            path_str.to_string()
-        }
-    } else {
-        path_str.to_string()
-    };
-    let path = PathBuf::from(&path_str);
-    match path.canonicalize() {
-        Ok(p) => p,
-        Err(_) => normalize_path(&path),
+/// Expand the home shorthand, but do not silently follow symlinks or erase
+/// parent components before the descriptor-based walk in storage.
+pub fn resolve_path(value: &str) -> Result<PathBuf, crate::error::FlowError> {
+    use crate::error::FlowError;
+    if value.trim().is_empty() {
+        return Err(FlowError::Other("choose a directory or file".into()));
     }
+    let path = if let Some(tail) = value.strip_prefix("~/") {
+        PathBuf::from(
+            std::env::var_os("HOME").ok_or_else(|| FlowError::Other("HOME is unset".into()))?,
+        )
+        .join(tail.trim_start_matches('/'))
+    } else {
+        PathBuf::from(value)
+    };
+    let path = std::path::absolute(path)?;
+    if is_forbidden_path(&path)
+        || path.components().any(|c| {
+            c == std::path::Component::ParentDir
+                || matches!(
+                    c.as_os_str().to_str(),
+                    Some(".flow-recovery" | ".flow-reports")
+                )
+        })
+    {
+        return Err(FlowError::Other(format!(
+            "refusing protected or ambiguous path: {}",
+            path.display()
+        )));
+    }
+    Ok(path)
 }
 
 pub fn is_managed_path(path: &Path, root: &Path) -> bool {
@@ -228,218 +211,173 @@ pub fn is_managed_path(path: &Path, root: &Path) -> bool {
     let Some(first) = rel.components().next() else {
         return false;
     };
-    let part = first.as_os_str().to_string_lossy();
-    part == sorted_dirs::MP4
-        || part == sorted_dirs::LRF
-        || part == sorted_dirs::OTHER
-        || part == sorted_dirs::LOW
+    matches!(
+        first.as_os_str().to_str(),
+        Some(
+            sorted_dirs::MP4
+                | sorted_dirs::LRF
+                | sorted_dirs::OTHER
+                | sorted_dirs::LOW
+                | "MP4_C"
+                | "MP4_tiny"
+        )
+    )
 }
 
-pub fn iter_files(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scan {
+    Sort,
+    Filter,
+    Compress,
+}
+
+fn project_dir(path: &Path) -> Result<bool, crate::error::FlowError> {
+    for marker in [".git", ".hg", ".svn"] {
+        if occupied(&path.join(marker))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Collect a stable, ordered list before mutating anything. A scan error must
+/// not turn into a successful operation on an incomplete set of files.
+pub(crate) fn iter_files(
     root: &Path,
-    include_managed: bool,
-    skip_dirs: &HashSet<&str>,
-    skip_names: &HashSet<String>,
-) -> Vec<PathBuf> {
+    scope: Scan,
+    excluded: &[&Path],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<PathBuf>, crate::error::FlowError> {
+    use crate::error::FlowError;
+
+    crate::storage::validate_dir(root)?;
     let mut files = Vec::new();
-    let mut skip_set: HashSet<String> = skip_names.iter().cloned().collect();
-    for s in SKIP_FILES {
-        skip_set.insert(s.to_string());
-    }
-    walk_dir(
-        root,
-        root,
-        include_managed,
-        skip_dirs,
-        &skip_set,
-        &mut files,
-    );
-    files
-}
-
-fn walk_dir(
-    current: &Path,
-    root: &Path,
-    include_managed: bool,
-    skip_dirs: &HashSet<&str>,
-    skip_set: &HashSet<String>,
-    files: &mut Vec<PathBuf>,
-) {
-    let entries = match fs::read_dir(current) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
+    let mut entries = walkdir::WalkDir::new(root)
+        .follow_root_links(false)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(entry) = entries.next() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(FlowError::Cancelled);
+        }
+        let entry = entry.map_err(|e| FlowError::Other(format!("scan failed: {e}")))?;
         let path = entry.path();
-
-        if path.is_symlink() {
+        let kind = entry.file_type();
+        if kind.is_symlink() {
             continue;
         }
-
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-
-        if path.is_dir() {
-            if skip_dirs.contains(name.as_str()) {
-                continue;
+        let name = entry.file_name();
+        let skip = entry.depth() > 0
+            && (name.as_encoded_bytes().starts_with(b".")
+                || excluded.contains(&path)
+                || (scope == Scan::Sort && is_managed_path(path, root))
+                || (kind.is_dir()
+                    && matches!(
+                        name.to_str(),
+                        Some(sorted_dirs::LOW | sorted_dirs::LRF | "MP4_C" | "MP4_tiny")
+                    )));
+        if skip {
+            if kind.is_dir() {
+                entries.skip_current_dir();
             }
-            // Prune forbidden subtrees (defense in depth: e.g. /proc, /sys)
-            // even if the root itself was allowed through.
-            if is_forbidden_path(&path) {
-                continue;
-            }
-            if path != *root && !include_managed && is_managed_path(&path, root) {
-                continue;
-            }
-            walk_dir(&path, root, include_managed, skip_dirs, skip_set, files);
-        } else if path.is_file() {
-            if skip_set.contains(&name) {
-                continue;
-            }
-            if let Some(ext) = path.extension() {
-                let ext = ext.to_string_lossy().to_lowercase();
-                if ext == "log" || ext == "b3" {
-                    continue;
+            continue;
+        }
+        if kind.is_dir() {
+            if scope == Scan::Sort && project_dir(path)? {
+                if entry.depth() == 0 {
+                    return Err(FlowError::Other(format!(
+                        "refusing to sort a version-controlled project: {}",
+                        path.display()
+                    )));
                 }
+                entries.skip_current_dir();
             }
-            if !include_managed && is_managed_path(&path, root) {
-                continue;
-            }
-            files.push(path);
+            continue;
         }
+        if !kind.is_file() || name.to_str().is_some_and(|n| SKIP_FILES.contains(&n)) {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("b3") {
+            continue;
+        }
+        if scope == Scan::Compress
+            && (!ext.eq_ignore_ascii_case("mp4")
+                || path
+                    .file_stem()
+                    .is_some_and(|s| s.to_string_lossy().contains("_temp_")))
+        {
+            continue;
+        }
+        if path.to_str().is_none() {
+            return Err(FlowError::Other(format!(
+                "cannot safely represent non-UTF-8 path under {}",
+                root.display()
+            )));
+        }
+        files.push(entry.into_path());
+    }
+    Ok(files)
+}
+
+fn inspect(path: &Path) -> Result<Option<fs::Metadata>, crate::error::FlowError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(crate::error::FlowError::Other(format!(
+            "cannot inspect {}: {e}",
+            path.display()
+        ))),
     }
 }
 
-pub fn unique_destination(dest_dir: &Path, src: &Path, create_dir: bool) -> PathBuf {
-    if create_dir {
-        let _ = fs::create_dir_all(dest_dir);
-    }
-    let candidate = dest_dir.join(src.file_name().unwrap_or_default());
-    if !candidate.exists() {
-        return candidate;
-    }
-    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = src.extension().unwrap_or_default().to_string_lossy();
-    for i in 1..10_000u64 {
-        let c = dest_dir.join(format!("{}__{}.{}", stem, i, ext));
-        if !c.exists() {
-            return c;
-        }
-    }
-    // Fallback with timestamp
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    dest_dir.join(format!("{}__{}.{}", stem, ts, ext))
+/// A dangling symlink also takes up a name. Only NotFound means free.
+pub(crate) fn occupied(path: &Path) -> Result<bool, crate::error::FlowError> {
+    Ok(inspect(path)?.is_some())
 }
 
-pub fn verify_same_file(file_path: &Path, original_dev: u64, original_ino: u64) -> bool {
-    if file_path.is_symlink() {
-        return false;
-    }
-    match fs::metadata(file_path) {
-        Ok(meta) => {
-            use std::os::unix::fs::MetadataExt;
-            meta.dev() == original_dev && meta.ino() == original_ino
-        }
-        Err(_) => false,
+/// A directory, link or empty output cannot count as a completed companion.
+pub(crate) fn existing_output(path: &Path) -> Result<bool, crate::error::FlowError> {
+    match inspect(path)? {
+        None => Ok(false),
+        Some(m) if m.is_file() && m.len() > 0 => Ok(true),
+        Some(_) => Err(crate::error::FlowError::Other(format!(
+            "invalid existing output: {}",
+            path.display()
+        ))),
     }
 }
 
-/// Rename `src` to `dst` without ever overwriting an existing `dst`.
-///
-/// `fs::rename` on Unix silently replaces an existing destination, which
-/// makes the usual "check exists() then rename" pattern racy. link(2) is
-/// used instead: it fails with EEXIST if `dst` already exists, so claiming
-/// the destination name is atomic. Unlinking the source then completes the
-/// move. Like rename(2), this requires both paths to be on the same
-/// filesystem (all call sites move within one root/output tree).
-pub fn rename_no_overwrite(src: &Path, dst: &Path) -> Result<(), crate::error::FlowError> {
-    fs::hard_link(src, dst).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            crate::error::FlowError::Other(format!("destination already exists: {}", dst.display()))
-        } else {
-            crate::error::FlowError::Other(format!("rename failed: {}", e))
-        }
-    })?;
-    fs::remove_file(src)
-        .map_err(|e| crate::error::FlowError::Other(format!("remove source failed: {}", e)))?;
-    Ok(())
-}
-
-pub fn move_file(
+/// Reserve destinations in memory even during Dry Run. A duplicate is kept
+/// under its own name, never silently unlinked on the basis of a digest.
+pub(crate) fn reserve_destination(
+    dest_dir: &Path,
     src: &Path,
-    dst_dir: &Path,
-    b3sum_available: bool,
+    reserved: &mut HashSet<PathBuf>,
 ) -> Result<PathBuf, crate::error::FlowError> {
-    fs::create_dir_all(dst_dir)
-        .map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
-
-    let exact = dst_dir.join(src.file_name().unwrap_or_default());
-    if !exact.exists() {
-        rename_no_overwrite(src, &exact)?;
-        return Ok(exact);
-    }
-
-    if b3sum_available {
-        if let Some(dup) = find_duplicate(dst_dir, src) {
-            fs::remove_file(src)
-                .map_err(|e| crate::error::FlowError::Other(format!("remove failed: {}", e)))?;
-            return Ok(dup);
+    let mut candidate = dest_dir.join(src.file_name().unwrap_or_default());
+    for number in 1..=100_000 {
+        if !reserved.contains(&candidate) && !occupied(&candidate)? {
+            reserved.insert(candidate.clone());
+            return Ok(candidate);
         }
+        let mut name = src.file_stem().unwrap_or_default().to_os_string();
+        name.push(format!("__{number}"));
+        if let Some(ext) = src.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+        candidate = dest_dir.join(name);
     }
-
-    let final_path = unique_destination(dst_dir, src, false);
-    rename_no_overwrite(src, &final_path)?;
-    Ok(final_path)
+    Err(crate::error::FlowError::Other(format!(
+        "too many destination collisions for {}",
+        src.display()
+    )))
 }
 
-fn find_duplicate(dst_dir: &Path, src: &Path) -> Option<PathBuf> {
-    let src_size = fs::metadata(src).ok()?.len();
-    let mut src_hash: Option<String> = None;
-
-    let entries = fs::read_dir(dst_dir).ok()?;
-    for entry in entries.flatten() {
-        let candidate = entry.path();
-        if !candidate.is_file() {
-            continue;
-        }
-        let name = candidate.file_name().unwrap_or_default().to_string_lossy();
-        if name.contains(INDEX_NAME) {
-            continue;
-        }
-        let name_str: &str = &name;
-        if SKIP_FILES.contains(&name_str) {
-            continue;
-        }
-        if candidate == src {
-            continue;
-        }
-        if fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0) != src_size {
-            continue;
-        }
-        if src_hash.is_none() {
-            if src.is_symlink() {
-                return None;
-            }
-            src_hash = super::index::hash_file(src).ok();
-            src_hash.as_ref()?;
-            // recheck size after hashing
-            if fs::metadata(src).map(|m| m.len()).unwrap_or(0) != src_size {
-                return None;
-            }
-        }
-        if let (Some(ref hash), Ok(cand_hash)) = (&src_hash, super::index::hash_file(&candidate)) {
-            if *hash == cand_hash {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+pub fn unique_destination(dest_dir: &Path, src: &Path) -> Result<PathBuf, crate::error::FlowError> {
+    reserve_destination(dest_dir, src, &mut HashSet::new())
 }
 
 pub fn validate_device(device: &str) -> Result<(), crate::error::FlowError> {
@@ -517,75 +455,91 @@ mod tests {
     fn unique_destination_picks_free_name() {
         let dir = tempfile::tempdir().unwrap();
         let src = Path::new("/video.mp4");
-        let first = unique_destination(dir.path(), src, false);
+        let first = unique_destination(dir.path(), src).unwrap();
         assert_eq!(first, dir.path().join("video.mp4"));
         fs::write(&first, b"x").unwrap();
-        let second = unique_destination(dir.path(), src, false);
+        let second = unique_destination(dir.path(), src).unwrap();
         assert_eq!(second, dir.path().join("video__1.mp4"));
+        std::os::unix::fs::symlink("missing", &second).unwrap();
+        let mut reserved = HashSet::new();
+        for n in [2, 3] {
+            assert_eq!(
+                reserve_destination(dir.path(), src, &mut reserved).unwrap(),
+                dir.path().join(format!("video__{n}.mp4"))
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_outputs_are_not_successful_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        assert!(!existing_output(&path).unwrap());
+        fs::write(&path, b"").unwrap();
+        assert!(existing_output(&path).is_err());
+        fs::write(&path, b"video").unwrap();
+        assert!(existing_output(&path).unwrap());
+        let link = dir.path().join("link.mp4");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(existing_output(&link).is_err());
+        assert!(existing_output(dir.path()).is_err());
     }
 
     #[test]
     fn rename_no_overwrite_moves_and_never_clobbers() {
-        let dir = tempfile::tempdir().unwrap();
+        use crate::storage::{rename, Source};
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let src = dir.path().join("a.bin");
         let dst = dir.path().join("b.bin");
         fs::write(&src, b"new").unwrap();
-        rename_no_overwrite(&src, &dst).unwrap();
+        rename(&Source::open(&src).unwrap(), &dst).unwrap();
         assert!(!src.exists());
         assert_eq!(fs::read(&dst).unwrap(), b"new");
 
-        // Existing destination must survive; source must stay put.
-        let src2 = dir.path().join("c.bin");
-        fs::write(&src2, b"incoming").unwrap();
-        let err = rename_no_overwrite(&src2, &dst).unwrap_err();
-        assert!(err.to_string().contains("already exists"));
+        fs::write(&src, b"incoming").unwrap();
+        assert!(rename(&Source::open(&src).unwrap(), &dst).is_err());
         assert_eq!(fs::read(&dst).unwrap(), b"new");
-        assert_eq!(fs::read(&src2).unwrap(), b"incoming");
-    }
-
-    #[test]
-    fn move_file_moves_and_deduplicates_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let src_dir = dir.path().join("src");
-        let dst_dir = dir.path().join("dst");
-        fs::create_dir_all(&src_dir).unwrap();
-
-        let f1 = src_dir.join("v.mp4");
-        fs::write(&f1, b"aaa").unwrap();
-        let moved = move_file(&f1, &dst_dir, false).unwrap();
-        assert_eq!(moved, dst_dir.join("v.mp4"));
-        assert!(!f1.exists());
-
-        // Name clash with different content (b3sum disabled): renamed to __1,
-        // the pre-existing file is never overwritten.
-        let f2 = src_dir.join("v.mp4");
-        fs::write(&f2, b"bbb").unwrap();
-        let moved2 = move_file(&f2, &dst_dir, false).unwrap();
-        assert_eq!(moved2, dst_dir.join("v__1.mp4"));
-        assert_eq!(fs::read(dst_dir.join("v.mp4")).unwrap(), b"aaa");
-        assert_eq!(fs::read(&moved2).unwrap(), b"bbb");
+        assert_eq!(fs::read(&src).unwrap(), b"incoming");
     }
 
     #[test]
     fn iter_files_respects_managed_dirs_and_extensions() {
-        // Cannot use the system temp dir here: /tmp is on the forbidden
-        // list, and walk_dir prunes forbidden subtrees while descending.
-        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
-        fs::create_dir_all(&base).unwrap();
-        let dir = tempfile::tempdir_in(base).unwrap();
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = dir.path();
-        fs::create_dir_all(root.join(sorted_dirs::MP4)).unwrap();
-        fs::create_dir_all(root.join("sub")).unwrap();
-        fs::write(root.join("a.mp4"), b"x").unwrap();
-        fs::write(root.join("sub/b.mkv"), b"x").unwrap();
-        fs::write(root.join(format!("{}/c.mp4", sorted_dirs::MP4)), b"x").unwrap();
-        fs::write(root.join("note.log"), b"x").unwrap();
-
-        let files = iter_files(root, false, &HashSet::new(), &HashSet::new());
-        assert_eq!(files.len(), 2);
-
-        let all = iter_files(root, true, &HashSet::new(), &HashSet::new());
-        assert_eq!(all.len(), 3);
+        for sub in [
+            "MP4",
+            "sub",
+            ".git-data",
+            "MP4_C",
+            "MP4_tiny",
+            "out",
+            "project/.git",
+        ] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        for f in [
+            "a.mp4",
+            "sub/b.mkv",
+            "MP4/c.mp4",
+            "note.log",
+            ".env",
+            ".git-data/f.mp4",
+            "MP4_C/e.mp4",
+            "MP4_tiny/e.mp4",
+            "out/other.mp4",
+            "project/code.rs",
+        ] {
+            fs::write(root.join(f), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink("a.mp4", root.join("link.mp4")).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let out = root.join("out");
+        let files = iter_files(root, Scan::Sort, &[&out], &cancel).unwrap();
+        assert_eq!(files, [root.join("a.mp4"), root.join("sub/b.mkv")]);
+        let mp4 = iter_files(root, Scan::Compress, &[&out], &cancel).unwrap();
+        assert_eq!(mp4, [root.join("MP4/c.mp4"), root.join("a.mp4")]);
+        fs::create_dir(root.join(".git")).unwrap();
+        assert!(iter_files(root, Scan::Sort, &[], &cancel).is_err());
     }
 
     #[test]

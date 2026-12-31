@@ -2,28 +2,28 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-A Linux desktop tool for sorting, filtering, and compressing video files into AV1 — with BLAKE3 deduplication indexing.
-
-Built with [egui](https://github.com/emilk/egui) and [eframe](https://github.com/emilk/egui).
+Flow is a Linux desktop app for organizing video, encoding AV1, making HEVC previews and maintaining BLAKE3 integrity baselines. Built with [egui](https://github.com/emilk/egui) and [eframe](https://github.com/emilk/egui).
 
 ## Features
 
-- **Sort** — Organize files by extension into `MP4/`, `PREVIEW/`, `OTHER/` directories
-- **Filter** — Quarantine low-quality videos (duration ≤ 3 s) into `LOW_QUALITY/`
-- **Compress** — Transcode video to AV1 via VAAPI (hardware) or SVT-AV1 (software), preserving 10-bit depth, static color metadata (primaries/transfer/colorspace/range) and timestamps
-- **Preview** — Generate tiny 1080p HEVC previews via VAAPI (hardware decode + encode): landscape 1920×1080 / portrait 1080×1920, VBR with target = source bitrate / 20 and max = source bitrate / 6, audio copied, output suffixed `_tiny`
-- **Index** — Create BLAKE3 hash indexes for deduplication
-- **Full Pipeline** — Run all steps sequentially with a single click
+| Action | What it does |
+|---|---|
+| **Sort** | Recursively move MP4 files to `MP4/`, LRF files to `PREVIEW/` and other eligible files to `OTHER/` |
+| **Filter** | Move clips of 3 seconds or less into `LOW_QUALITY/` |
+| **Compress** | Encode eligible MP4 files as AV1 using VAAPI or SVT-AV1, with support for 10-bit video, static color metadata and file timestamps |
+| **Preview** | Generate `_tiny.mp4` HEVC Main10 previews using VAAPI, with copied audio and 1920×1080 landscape or 1080×1920 portrait video |
+| **Index** | Add new files to a `.b3` checksum list |
+| **Full Pipeline** | Sort → Filter in `MP4/` → Compress → Index. Run Preview separately |
 
 ## Prerequisites
 
-| Dependency | Purpose | Install |
+| Dependency | Use | Installation |
 |---|---|---|
-| **ffmpeg** / **ffprobe** | Video transcoding & probing | `sudo apt install ffmpeg` |
-| **b3sum** | BLAKE3 file hashing | `cargo install b3sum` |
-| **qt-faststart** | Lossless MP4 faststart remux (used when **Fast Start MP4** is enabled and a transcode does not beat the size gate) | build from `ffmpeg/tools/qt-faststart.c` (`make qt-faststart` in the ffmpeg source tree) and install to `/usr/bin` or `/usr/local/bin`, or any PATH location |
+| **ffmpeg** / **ffprobe** | Media probing and conversion | Install the distribution's FFmpeg package with the encoders you need |
+| **b3sum** | BLAKE3 indexing and verification | Install the system package or run `cargo install --locked b3sum` |
+| **qt-faststart** | Optional lossless MP4 remux | Use the FFmpeg package or build `make qt-faststart` in the FFmpeg source tree |
 
-Hardware encoding requires a VAAPI-capable GPU and the `/dev/dri/renderD128` device node.
+Flow looks in `/usr/bin` and `/usr/local/bin`. It also checks the Cargo bin directory for `b3sum`. Use trusted installations and keep these tools up to date. VAAPI requires a supported GPU, driver and access to a render node such as `/dev/dri/renderD128`.
 
 ## Building
 
@@ -33,76 +33,90 @@ Hardware encoding requires a VAAPI-capable GPU and the `/dev/dri/renderD128` dev
 
 ```bash
 sudo apt update
-sudo apt install -y libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+sudo apt install -y build-essential git libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev \
   libgl-dev libclang-dev pkg-config ffmpeg
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install -y libXi-devel libXcursor-devel libXrandr-devel libXinerama-devel \
+sudo dnf install -y gcc git libXi-devel libXcursor-devel libXrandr-devel libXinerama-devel \
   mesa-libGL-devel clang-devel pkgconf-pkg-config ffmpeg
 ```
 
 ### 2. Rust toolchain
 
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"
-```
+Install stable Rust with [rustup](https://rustup.rs/). Use the checked-in dependency lockfile.
 
 ### 3. Build & run
 
 ```bash
-git clone https://github.com/JasonL111/flow-rs.git
-cd flow-rs
-
-# debug
-cargo run
-
-# release (optimized binary)
-cargo build --release
+git clone https://github.com/JasonL111/Flow-rs.git
+cd Flow-rs
+cargo run --locked
+# Release build
+cargo build --release --locked
 ./target/release/flow
 ```
 
 ## Usage
 
-Launch the GUI and select a root directory. Choose an action from the sidebar:
+Choose a dedicated media folder under **Root**. The initial root is empty. Changing it resets the source, output and index paths. **Dry Run** and **Keep Originals** start enabled.
 
-| Action | Description |
-|---|---|
-| **Sort** | Move files into `MP4/`, `PREVIEW/`, `OTHER/` by extension |
-| **Filter** | Move short videos (≤ 3 s) into `LOW_QUALITY/` |
-| **Compress** | Transcode eligible videos to AV1; output goes to source dir or a separate `_C` dir |
-| **Preview** | Generate tiny 1080p HEVC previews (`_tiny.mp4`) via VAAPI into a separate `_tiny` dir |
-| **Index** | Scan a directory and build a `.b3` BLAKE3 index file |
-| **Full Pipeline** | Sort → Filter → Compress → Index |
+1. Select an action and click **Run**. Dry Run can probe files but creates no outputs or directories. Steps that depend on future moves or encodes are marked `deferred`.
+2. Review the plan. The default input for compression and preview is `MP4/`. The suggested output folders are `MP4_C/` and `MP4_tiny/`.
+3. Uncheck **Dry Run**, run again and confirm the Live paths. Review the completed, skipped and failed counts. A failed batch stops the pipeline. Cancellation and failures leave completed work in place.
+
+Sort skips hidden entries, version-controlled project trees, managed folders and the default output folders. Full Pipeline also excludes the selected output subfolder from sorting. Keep other custom outputs outside the sorting tree. Sort and Filter preserve duplicate files using names such as `clip__1.mp4`, even when the contents match.
 
 ### Settings
 
-| Setting | Description |
+| Setting | Behavior |
 |---|---|
-| **Dry Run** | Preview operations without modifying files |
-| **Encoder** | `VAAPI` (hardware, via `/dev/dri/renderD128`) or `SVT-AV1` (software) |
-| **Codec Mode** | `non_av1` — transcode everything that isn't AV1; `hevc_only` — transcode only H.265/HEVC |
-| **Keep Originals** | Preserve source files alongside compressed `_av1.mp4` companions |
-| **Fast Start MP4** | Move the `moov` atom to the front of transcoded MP4 files (`+faststart`) so playback can begin before download finishes. When a transcode does not beat the size gate, the original is losslessly remuxed with `qt-faststart` to keep the faststart invariant; if that remux fails, a non-faststart copy is emitted with the `_qtfail` suffix and a warning is logged |
+| **Encoder** | VAAPI by default, or SVT-AV1 for software compression. Preview always uses VAAPI |
+| **Codec Mode** | `non_av1` selects non-AV1 video. `hevc_only` selects H.265/HEVC |
+| **Keep Originals** | Create companion files such as `_av1.mp4`. Unchecking allows moves or replacement. Sources with extra unmapped tracks are retained during transcoding |
+| **Size keep ratio** | The AV1 file must be smaller than 90% of the original by default. Otherwise Flow keeps the original content and uses `_oth` for companion files |
+| **Fast Start MP4** | Move the `moov` atom to the front. If the size test fails, try `qt-faststart`. A failed remux logs a warning and uses `_qtfail` for the unmodified content |
+
+Files tagged `_av1`, `_oth` or `_qtfail` can be copied or moved without encoding. Existing companions and previews can be skipped by name. Check their contents before relying on them. Preview targets 1/20 of the source bitrate with a 300 kb/s floor and a maximum of 1/6 of the source bitrate or the target, whichever is greater.
 
 ### SVT-AV1 options
 
-When using the software encoder:
+- **Preset** ranges from 0 to 13, default 8. Lower values favor quality over speed.
+- **CRF** ranges from 0 to 63, default 30. Lower values generally yield larger, higher-quality files.
+- **CPU Limit** uses `/usr/bin/taskset` to restrict the encoder to the first *N* logical CPUs allowed by the current affinity mask. Leave blank for no affinity restriction.
 
-- **Preset** (0–13) — lower = slower, better quality; default 8
-- **CRF** (0–63) — lower = better quality, larger file; default 30
-- **CPU Limit** — pin the encoder process to at most *N* logical CPUs via Linux CPU affinity (`taskset -c 0-N-1`). Leave empty for no limit. This is **not** SVT `lp`/`pin` or an FFmpeg thread count — the kernel scheduler simply prevents FFmpeg's threads from running outside the chosen CPU range. Requires the `taskset` utility.
+## Checking a BLAKE3 baseline
 
-## Safety
+Each record contains 64 lowercase hexadecimal digits, two spaces and a path relative to the scan directory. Sync hashes only new paths. It retains previous hashes and missing entries so verification can detect changed or deleted files. Run the check from the scan directory, even when the index is stored elsewhere.
 
-- **Dry run** mode previews all operations before committing
-- **Forbidden paths** — refuses to operate on system directories (`/proc`, `/sys`, `/dev`, `/etc`, …)
-- **File locking** — uses `flock(2)` on `.flow.lock` to prevent concurrent instances on the same root
-- **Integrity checks** — verifies file size and inode before overwriting; validates transcoded duration before replacing originals
-- **Size gate** — keeps the original if the AV1 output isn't small enough (configurable in the UI; default requires output `< 0.90` × original size, i.e. at least 10 % smaller)
+```bash
+cd /data/import/MP4_C
+b3sum -c MP4_C.b3
+```
+
+If your local command for `b3sum` is `b3`, use `b3 -c MP4_C.b3`. Keep a trusted copy of the baseline separately. When an old flat index has ambiguous names, preserve it and choose a new `.b3` path. Unreadable entries, links or invalid records stop indexing.
+
+## Safety and recovery
+
+- Run as an unprivileged user on a local Linux filesystem supporting directory locks, `renameat2` and directory sync. Moves require the same filesystem. Choose UTF-8 paths outside protected directories (including `/tmp` and `/var`). Flow rejects `..` and symlinks in selected paths. Media scans skip links.
+- Flow locks job directories and checks source identity and metadata before committing. Other software can still change files. Finish imports first, pause concurrent writers and keep backups. For untrusted media, isolate the job and deny network access even during Dry Run. The media tools access open files via `/proc/<pid>/fd`.
+- Workers inherit Linux `no_new_privs` and a minimal environment. Media inputs are restricted to local formats and protocols. Probes have 60 seconds, hashing and remuxing have one hour per file, and encodes have 24 hours with a five-minute output inactivity timeout. Per-process virtual memory caps are 4 GiB for probes/hashing, 16 GiB for remuxing and 32 GiB for encoding. Use OS isolation and quotas for untrusted input.
+- Flow checks media duration and stream properties before publishing encodes. Replaced originals and previous index versions go to a private `.flow-recovery/<id>/` next to the affected file. Verify results, restore any needed files and clean up manually to reclaim space.
+- **Save task log** is off by default. When enabled for Live runs, it saves reports under `.flow-reports/` in the root. They may include filenames and require manual cleanup.
+
+## Regression checks
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+# With b3sum, FFprobe and FFmpeg supporting libx264 and libsvtav1
+cargo test --locked -- --include-ignored --skip preview_all_encodes_landscape_and_portrait
+# With a compatible VAAPI device at /dev/dri/renderD128
+cargo test --locked preview_all_encodes_landscape_and_portrait -- --ignored
+```
 
 ## License
 

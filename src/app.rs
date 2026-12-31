@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
-use fs2::FileExt;
+use crate::{error::FlowError, storage};
 
 use crate::messages::{ActionRequest, AppAction, CodecMode, EncoderType, ProgressState, UiMessage};
 use crate::pipeline;
@@ -24,6 +24,7 @@ pub struct FlowApp {
     vaapi_target_bitrate: f64,
     vaapi_max_bitrate: f64,
     dry_run: bool,
+    save_report: bool,
     codec_mode: CodecMode,
     keep_original: bool,
     encoder: EncoderType,
@@ -52,16 +53,13 @@ pub struct FlowApp {
     // Worker
     cancel_flag: Arc<AtomicBool>,
     ui_rx: Option<Receiver<UiMessage>>,
-    lock_file: Option<std::fs::File>,
-    lock_path: Option<PathBuf>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    paths_root: String,
+    pending: Option<ActionRequest>,
 }
 
 impl Default for FlowApp {
     fn default() -> Self {
-        let root = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| ".".to_string());
-
         let device = if std::path::Path::new("/dev/dri/renderD128").exists() {
             "/dev/dri/renderD128".to_string()
         } else {
@@ -80,11 +78,12 @@ impl Default for FlowApp {
         };
 
         Self {
-            root,
+            root: String::new(),
             device,
             vaapi_target_bitrate: 36.0,
             vaapi_max_bitrate: 46.0,
-            dry_run: false,
+            dry_run: true,
+            save_report: false,
             codec_mode: CodecMode::NonAv1,
             keep_original: true,
             encoder: EncoderType::Vaapi,
@@ -111,8 +110,9 @@ impl Default for FlowApp {
 
             cancel_flag: Arc::new(AtomicBool::new(false)),
             ui_rx: None,
-            lock_file: None,
-            lock_path: None,
+            worker: None,
+            paths_root: String::new(),
+            pending: None,
         }
     }
 }
@@ -127,9 +127,9 @@ impl FlowApp {
 
     fn classify_level(msg: &str) -> LogLevel {
         let lower = msg.to_lowercase();
-        if lower.contains("failed") || lower.contains("error") {
+        if (lower.contains("failed") && !lower.contains("failed=0")) || lower.contains("error") {
             LogLevel::Error
-        } else if lower.contains("skip")
+        } else if (lower.contains("skip") && !lower.contains("skipped=0"))
             || lower.contains("already")
             || lower.contains("output not smaller")
             || lower.contains("quarantined")
@@ -141,40 +141,24 @@ impl FlowApp {
         }
     }
 
-    fn check_forbidden_paths(&mut self) -> bool {
-        let paths: [(&str, &str); 6] = [
-            (&self.compress_source, "compress source"),
-            (&self.compress_output, "compress output"),
-            (&self.preview_source, "preview source"),
-            (&self.preview_output, "preview output"),
-            (&self.index_scan_root, "index scan root"),
-            (&self.index_path, "index path"),
-        ];
-        for (path_str, label) in &paths {
-            if path_str.is_empty() {
-                continue;
-            }
-            let resolved = utils::resolve_path(path_str);
-            if utils::is_forbidden_path(&resolved) {
+    fn finish_worker(&mut self) {
+        self.running = false;
+        self.progress = ProgressState::default();
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() {
                 self.log(
-                    format!(
-                        "refusing to operate on system directory: {} ({})",
-                        resolved.display(),
-                        label
-                    ),
+                    "worker stopped unexpectedly; verify partial results".into(),
                     LogLevel::Error,
                 );
-                return false;
             }
         }
-        true
     }
 
-    fn cleanup_lock(&mut self) {
-        self.lock_file = None;
-        if let Some(ref p) = self.lock_path.take() {
-            let _ = std::fs::remove_file(p);
-        }
+    fn dialog_open(&self) -> bool {
+        self.pending.is_some()
+            || self.show_index_dialog
+            || self.show_compress_dialog
+            || self.show_preview_dialog
     }
 
     fn process_messages(&mut self) {
@@ -216,34 +200,26 @@ impl FlowApp {
                         self.log(line, level);
                     }
                     UiMessage::Done => {
-                        self.running = false;
-                        self.progress = ProgressState::default();
-                        self.cleanup_lock();
-                        self.cancel_flag
-                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        self.finish_worker();
                     }
                     UiMessage::Error(e) => {
                         self.log(format!("error: {}", e), LogLevel::Error);
-                        self.running = false;
-                        self.progress = ProgressState::default();
-                        self.cleanup_lock();
-                        self.cancel_flag
-                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        self.finish_worker();
                     }
                     UiMessage::Cancelled => {
                         self.log("cancelled".to_string(), LogLevel::Warn);
-                        self.running = false;
-                        self.progress = ProgressState::default();
-                        self.cleanup_lock();
-                        self.cancel_flag
-                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        self.finish_worker();
                     }
                 },
                 Err(std::sync::mpsc::TryRecvError::Empty) => drain = false,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.running = false;
-                    self.progress = ProgressState::default();
-                    self.cleanup_lock();
+                    if self.running {
+                        self.log(
+                            "worker disconnected before reporting completion".into(),
+                            LogLevel::Error,
+                        );
+                        self.finish_worker();
+                    }
                     drain = false;
                 }
             }
@@ -255,318 +231,331 @@ impl FlowApp {
         }
     }
 
+    fn prepare(&self) -> Result<ActionRequest, FlowError> {
+        let action = self.selected_action;
+        let root = utils::resolve_path(&self.root)?;
+        storage::validate_dir(&root)?;
+        let compress = matches!(action, AppAction::Compress | AppAction::FullPipeline);
+        let preview = action == AppAction::Preview;
+        let index = matches!(action, AppAction::Index | AppAction::FullPipeline);
+        if !self.dry_run && (preview || (compress && self.encoder == EncoderType::Vaapi)) {
+            utils::validate_device(&self.device)?;
+            use std::os::unix::fs::FileTypeExt;
+            if !std::fs::symlink_metadata(&self.device)
+                .is_ok_and(|m| m.file_type().is_char_device())
+            {
+                return Err(FlowError::Other(
+                    "select an available VAAPI render device".into(),
+                ));
+            }
+        }
+        let cpu_limit =
+            if compress && self.encoder == EncoderType::SvtAv1 && !self.cpu_limit.trim().is_empty()
+            {
+                let max = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+                Some(
+                    self.cpu_limit
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=max).contains(n))
+                        .ok_or_else(|| {
+                            FlowError::Other(format!("CPU limit must be between 1 and {max}"))
+                        })?,
+                )
+            } else {
+                None
+            };
+        let path =
+            |active: bool, value: &str, default: PathBuf| -> Result<Option<PathBuf>, FlowError> {
+                if !active {
+                    return Ok(None);
+                }
+                let p = if value.is_empty() {
+                    default
+                } else {
+                    utils::resolve_path(value)?
+                };
+                storage::validate_output(&p)?;
+                Ok(Some(p))
+            };
+        let mp4 = root.join(utils::sorted_dirs::MP4);
+        let compress_source = path(compress, &self.compress_source, mp4.clone())?;
+        let compress_output = path(
+            compress,
+            &self.compress_output,
+            compress_source.clone().unwrap_or_default(),
+        )?;
+        let preview_source = path(preview, &self.preview_source, mp4)?;
+        let preview_output = path(
+            preview,
+            &self.preview_output,
+            preview_source
+                .as_ref()
+                .map(|src| {
+                    let mut out = src.as_os_str().to_owned();
+                    out.push("_tiny");
+                    PathBuf::from(out)
+                })
+                .unwrap_or_default(),
+        )?;
+        let index_scan_root = path(index, &self.index_scan_root, root.clone())?;
+        let index_path = if let Some(scan) = &index_scan_root {
+            let path = if self.index_path.is_empty() {
+                let base = scan
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| FlowError::Other("choose an explicit index file".into()))?;
+                scan.join(format!("{base}.b3"))
+            } else {
+                utils::resolve_path(&self.index_path)?
+            };
+            storage::validate_output(
+                path.parent()
+                    .ok_or_else(|| FlowError::Other("invalid index path".into()))?,
+            )?;
+            Some(path)
+        } else {
+            None
+        };
+        Ok(ActionRequest {
+            action,
+            root,
+            device: self.device.clone(),
+            vaapi_target_bitrate: self.vaapi_target_bitrate,
+            vaapi_max_bitrate: self.vaapi_max_bitrate,
+            dry_run: self.dry_run,
+            save_report: self.save_report && !self.dry_run,
+            compress_source,
+            compress_output,
+            preview_source,
+            preview_output,
+            keep_original: self.keep_original,
+            codec_mode: self.codec_mode,
+            encoder: self.encoder,
+            svt_preset: self.svt_preset,
+            svt_crf: self.svt_crf,
+            cpu_limit,
+            mp4_faststart: self.mp4_faststart,
+            size_keep_ratio: self.size_keep_ratio,
+            index_scan_root,
+            index_path,
+        })
+    }
+
     fn start_action(&mut self) {
         if self.running {
             return;
         }
-
-        // VAAPI device validation only matters for actions that actually
-        // invoke the encoder; Sort/Filter/Index must not require a GPU.
-        let needs_encoder = matches!(
-            self.selected_action,
-            AppAction::Compress | AppAction::FullPipeline
-        );
-        if needs_encoder && self.encoder == EncoderType::Vaapi {
-            if let Err(e) = utils::validate_device(&self.device) {
-                self.log(e.to_string(), LogLevel::Error);
-                return;
-            }
+        match self.prepare() {
+            Err(e) => self.log(e.to_string(), LogLevel::Error),
+            Ok(req) if req.dry_run => self.launch(req),
+            Ok(req) => self.pending = Some(req),
         }
+    }
 
-        // Preview always encodes via hevc_vaapi, independent of the
-        // compress encoder selection, so the device is mandatory here.
-        if self.selected_action == AppAction::Preview {
-            if let Err(e) = utils::validate_device(&self.device) {
-                self.log(e.to_string(), LogLevel::Error);
-                return;
-            }
-        }
-
-        let root = utils::resolve_path(&self.root);
-        if !root.exists() {
-            self.log(
-                format!("root does not exist: {}", self.root),
-                LogLevel::Error,
-            );
-            return;
-        }
-        if !root.is_dir() {
-            self.log(
-                format!("root is not a directory: {}", self.root),
-                LogLevel::Error,
-            );
-            return;
-        }
-
-        // M3: Forbidden directories check
-        if utils::is_forbidden_path(&root) {
-            self.log(
-                format!(
-                    "refusing to operate on system directory: {}",
-                    root.display()
-                ),
-                LogLevel::Error,
-            );
-            return;
-        }
-
-        if !self.check_forbidden_paths() {
-            return;
-        }
-
-        // Lock file via flock(2) to prevent concurrent instances on same root
-        let lock_path = root.join(".flow.lock");
-        let lock_handle = match std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&lock_path)
-        {
-            Ok(h) => h,
-            Err(e) => {
-                self.log(format!("cannot create lock file: {}", e), LogLevel::Error);
-                return;
-            }
-        };
-
-        match lock_handle.try_lock_exclusive() {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                self.log(
-                    "another Flow instance is using this directory".to_string(),
-                    LogLevel::Error,
-                );
-                return;
-            }
-            Err(e) => {
-                self.log(format!("cannot acquire lock file: {}", e), LogLevel::Error);
-                return;
-            }
-        }
-
-        self.lock_file = Some(lock_handle);
-        self.lock_path = Some(lock_path);
-
-        let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiMessage>();
-
-        self.ui_rx = Some(ui_rx);
-        self.cancel_flag
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-
+    fn launch(&mut self, req: ActionRequest) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel_flag.clone();
-        let action = self.selected_action;
-        let device = self.device.clone();
-        let vaapi_target_bitrate = self.vaapi_target_bitrate;
-        let vaapi_max_bitrate = self.vaapi_max_bitrate;
-        let dry_run = self.dry_run;
-        let keep_original = self.keep_original;
-        let codec_mode = self.codec_mode;
-        let encoder = self.encoder;
-        let svt_preset = self.svt_preset;
-        let svt_crf = self.svt_crf;
-        // CPU affinity is only meaningful for the SVT-AV1 software encoder.
-        // For Sort/Filter/Index or VAAPI we must NOT touch the field, so that
-        // a stale/invalid value left over from a previous encoder choice can
-        // never block unrelated actions from running.
-        let needs_cpu_limit = needs_encoder && self.encoder == EncoderType::SvtAv1;
-        let cpu_limit = if !needs_cpu_limit || self.cpu_limit.trim().is_empty() {
-            None
-        } else {
-            match self.cpu_limit.trim().parse::<u32>() {
-                Ok(n) if n > 0 => {
-                    let available = std::thread::available_parallelism()
-                        .map(|n| n.get() as u32)
-                        .unwrap_or(1);
-                    if n > available {
-                        self.log(
-                            format!(
-                                "CPU limit must be between 1 and {}, got {}",
-                                available, n
-                            ),
-                            LogLevel::Error,
-                        );
-                        return;
-                    }
-                    Some(n)
-                }
-                Ok(_) => {
-                    self.log(
-                        "CPU limit must be a positive integer".to_string(),
-                        LogLevel::Error,
-                    );
-                    return;
-                }
-                Err(_) => {
-                    self.log(
-                        "CPU limit must be a positive integer".to_string(),
-                        LogLevel::Error,
-                    );
-                    return;
-                }
-            }
-        };
-        let mp4_faststart = self.mp4_faststart;
-        let size_keep_ratio = self.size_keep_ratio;
-        let compress_source = self.compress_source.clone();
-        let compress_output = self.compress_output.clone();
-        let preview_source = self.preview_source.clone();
-        let preview_output = self.preview_output.clone();
-        let index_scan_root = self.index_scan_root.clone();
-        let index_path = self.index_path.clone();
-
+        self.ui_rx = Some(rx);
         self.progress = ProgressState::default();
         self.running = true;
-
-        std::thread::spawn(move || {
-            let tx = ui_tx;
-            let req = ActionRequest {
-                action,
-                root: root.clone(),
-                device: device.clone(),
-                vaapi_target_bitrate,
-                vaapi_max_bitrate,
-                dry_run,
-                compress_source: if compress_source.is_empty() {
-                    None
-                } else {
-                    Some(utils::resolve_path(&compress_source))
-                },
-                compress_output: if compress_output.is_empty() {
-                    None
-                } else {
-                    Some(utils::resolve_path(&compress_output))
-                },
-                preview_source: if preview_source.is_empty() {
-                    None
-                } else {
-                    Some(utils::resolve_path(&preview_source))
-                },
-                preview_output: if preview_output.is_empty() {
-                    None
-                } else {
-                    Some(utils::resolve_path(&preview_output))
-                },
-                keep_original,
-                codec_mode,
-                encoder,
-                svt_preset,
-                svt_crf,
-                cpu_limit,
-                mp4_faststart,
-                size_keep_ratio,
-                index_scan_root: if index_scan_root.is_empty() {
-                    None
-                } else {
-                    Some(utils::resolve_path(&index_scan_root))
-                },
-                index_path: if index_path.is_empty() {
-                    None
-                } else {
-                    Some(utils::resolve_path(&index_path))
-                },
-            };
-
-            let result = match req.action {
-                AppAction::Sort => {
-                    let _ = tx.send(UiMessage::Log("--- sort ---".into()));
-                    pipeline::sort_by_extension(&req.root, req.dry_run, &tx, &cancel)
-                        .map(|n| format!("sorted {} files", n))
-                }
-                AppAction::Filter => {
-                    let _ = tx.send(UiMessage::Log("--- filter ---".into()));
-                    pipeline::filter_low_quality_videos(&req.root, req.dry_run, 3.0, &tx, &cancel)
-                        .map(|n| format!("quarantined {} files", n))
-                }
-                AppAction::Compress => {
-                    let _ = tx.send(UiMessage::Log("--- compress ---".into()));
-                    let src = req
-                        .compress_source
-                        .as_deref()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|| req.root.join("MP4"));
-                    let out = req
-                        .compress_output
-                        .as_deref()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|| src.clone());
-                    let enc_cfg = crate::compress::EncoderConfig::from_request(&req);
-                    pipeline::compress_all_mp4(
-                        &src,
-                        &out,
-                        &enc_cfg,
-                        req.dry_run,
-                        req.keep_original,
-                        req.codec_mode.as_str(),
-                        &tx,
-                        &cancel,
-                    )
-                    .map(|n| format!("compressed {} files", n))
-                }
-                AppAction::Preview => {
-                    let _ = tx.send(UiMessage::Log("--- preview ---".into()));
-                    let src = req
-                        .preview_source
-                        .as_deref()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|| req.root.join("MP4"));
-                    let out = req
-                        .preview_output
-                        .as_deref()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|| {
-                            std::path::PathBuf::from(format!(
-                                "{}_tiny",
-                                src.to_string_lossy().trim_end_matches('/')
-                            ))
-                        });
-                    crate::preview::preview_all(&src, &out, &req.device, req.dry_run, &tx, &cancel)
-                        .map(|n| format!("generated {} previews", n))
-                }
-                AppAction::Index => {
-                    let _ = tx.send(UiMessage::Log("--- index ---".into()));
-                    crate::index::sync_blake3_index(
-                        &req.root,
-                        req.dry_run,
-                        req.index_path,
-                        req.index_scan_root,
-                        &tx,
-                        &cancel,
-                    )
-                    .map(|n| format!("indexed {} entries", n))
-                }
-                AppAction::FullPipeline => {
-                    let _ = tx.send(UiMessage::Log("--- full pipeline ---".into()));
-                    let enc_cfg = crate::compress::EncoderConfig::from_request(&req);
-                    pipeline::full_pipeline(
-                        &req.root,
-                        &enc_cfg,
-                        req.dry_run,
-                        req.keep_original,
-                        req.codec_mode.as_str(),
-                        req.compress_source.as_deref(),
-                        req.compress_output.as_deref(),
-                        req.index_scan_root.as_deref(),
-                        req.index_path,
-                        &tx,
-                        &cancel,
-                    )
-                    .map(|_| "pipeline complete".to_string())
-                }
-            };
-
-            match result {
+        self.worker = Some(std::thread::spawn(move || {
+            let dry = req.dry_run;
+            let result = Self::execute(req, &tx, &cancel);
+            let status = match result {
                 Ok(summary) => {
-                    let _ = tx.send(UiMessage::Log(format!("=== {} ===", summary)));
-                    let _ = tx.send(UiMessage::Done);
+                    let prefix = if dry { "Dry Run · " } else { "" };
+                    let _ = tx.send(UiMessage::Log(format!("=== {prefix}{summary} ===")));
+                    UiMessage::Done
                 }
-                Err(crate::error::FlowError::Cancelled) => {
-                    let _ = tx.send(UiMessage::Cancelled);
-                }
-                Err(e) => {
-                    let _ = tx.send(UiMessage::Error(e.to_string()));
+                Err(FlowError::Cancelled) => UiMessage::Cancelled,
+                Err(e) => UiMessage::Error(e.to_string()),
+            };
+            let _ = tx.send(status);
+        }));
+    }
+
+    fn execute(
+        req: ActionRequest,
+        tx: &std::sync::mpsc::Sender<UiMessage>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<String, FlowError> {
+        let mut dirs = vec![req.root.as_path()];
+        dirs.extend(
+            [
+                req.compress_source.as_deref(),
+                req.compress_output.as_deref(),
+                req.preview_source.as_deref(),
+                req.preview_output.as_deref(),
+                req.index_scan_root.as_deref(),
+                req.index_path.as_deref().and_then(|p| p.parent()),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        let _locks = storage::lock_job(&dirs, req.dry_run)?;
+        storage::validate_dir(&req.root)?;
+        crate::process::check_cancel(cancel)?;
+        crate::report::record(req, tx, |req, relay| Self::dispatch(req, relay, cancel))
+    }
+
+    fn dispatch(
+        req: ActionRequest,
+        tx: &std::sync::mpsc::Sender<UiMessage>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<String, FlowError> {
+        match req.action {
+            AppAction::Sort => {
+                let _ = tx.send(UiMessage::Log("--- sort ---".into()));
+                pipeline::sort_by_extension(&req.root, req.dry_run, tx, cancel)
+                    .map(|n| format!("sorted {} files", n))
+            }
+            AppAction::Filter => {
+                let _ = tx.send(UiMessage::Log("--- filter ---".into()));
+                pipeline::filter_low_quality_videos(&req.root, req.dry_run, 3.0, tx, cancel)
+                    .map(|n| format!("quarantined {} files", n))
+            }
+            AppAction::Compress => {
+                let _ = tx.send(UiMessage::Log("--- compress ---".into()));
+                let src = req
+                    .compress_source
+                    .as_deref()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| req.root.join("MP4"));
+                let out = req
+                    .compress_output
+                    .as_deref()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| src.clone());
+                let enc_cfg = crate::compress::EncoderConfig::from_request(&req);
+                pipeline::compress_all_mp4(
+                    &src,
+                    &out,
+                    &enc_cfg,
+                    req.dry_run,
+                    req.keep_original,
+                    req.codec_mode.as_str(),
+                    tx,
+                    cancel,
+                )
+                .map(|n| format!("processed {} files", n))
+            }
+            AppAction::Preview => {
+                let _ = tx.send(UiMessage::Log("--- preview ---".into()));
+                let src = req
+                    .preview_source
+                    .as_deref()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| req.root.join("MP4"));
+                let out = req
+                    .preview_output
+                    .as_deref()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| {
+                        std::path::PathBuf::from(format!(
+                            "{}_tiny",
+                            src.to_string_lossy().trim_end_matches('/')
+                        ))
+                    });
+                crate::preview::preview_all(&src, &out, &req.device, req.dry_run, tx, cancel)
+                    .map(|n| format!("generated {} previews", n))
+            }
+            AppAction::Index => {
+                let _ = tx.send(UiMessage::Log("--- index ---".into()));
+                crate::index::sync_blake3_index(
+                    &req.root,
+                    req.dry_run,
+                    req.index_path,
+                    req.index_scan_root,
+                    tx,
+                    cancel,
+                )
+                .map(|n| format!("indexed {} entries", n))
+            }
+            AppAction::FullPipeline => {
+                let _ = tx.send(UiMessage::Log("--- full pipeline ---".into()));
+                let enc_cfg = crate::compress::EncoderConfig::from_request(&req);
+                pipeline::full_pipeline(
+                    &req.root,
+                    &enc_cfg,
+                    req.dry_run,
+                    req.keep_original,
+                    req.codec_mode.as_str(),
+                    req.compress_source.as_deref(),
+                    req.compress_output.as_deref(),
+                    req.index_scan_root.as_deref(),
+                    req.index_path,
+                    tx,
+                    cancel,
+                )
+                .map(|_| "pipeline complete".to_string())
+            }
+        }
+    }
+
+    fn show_plan(ui: &mut egui::Ui, req: &ActionRequest) {
+        ui.heading(format!("{:?} · Live", req.action));
+        ui.label(format!("Root: {}", req.root.display()));
+        for (label, path) in [
+            ("Compression input", &req.compress_source),
+            ("Compression output", &req.compress_output),
+            ("Preview input", &req.preview_source),
+            ("Preview output", &req.preview_output),
+            ("Index scan", &req.index_scan_root),
+            ("Index file", &req.index_path),
+        ] {
+            if let Some(path) = path {
+                let text = format!("{label}: {}", path.display());
+                if path.starts_with(&req.root) {
+                    ui.label(text);
+                } else {
+                    ui.colored_label(egui::Color32::ORANGE, format!("{text} (outside root)"));
                 }
             }
-        });
+        }
+        if matches!(
+            req.action,
+            AppAction::Sort | AppAction::FullPipeline | AppAction::Filter
+        ) {
+            ui.label("Files will be moved. Name collisions keep both files.");
+        }
+        if req.compress_source.is_some() && !req.keep_original {
+            ui.label("Superseded originals go to .flow-recovery. Verify outputs before clearing it to reclaim disk space.");
+        }
+        if req.index_path.is_some() {
+            ui.label("Existing hashes stay unchanged. Use b3sum -c separately to detect changes.");
+        }
+        if req.save_report {
+            ui.label("Logs in .flow-reports may include file names. Delete them after review.");
+        }
+    }
+
+    fn confirm_live(&mut self, ctx: &egui::Context) {
+        let Some(req) = &self.pending else { return };
+        let mut start = false;
+        let mut dismiss = false;
+        egui::Window::new("Confirm file operations")
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(ui.ctx().content_rect().height() * 0.7)
+                    .show(ui, |ui| Self::show_plan(ui, req));
+                ui.horizontal(|ui| {
+                    dismiss = ui.button("Cancel").clicked();
+                    start = ui.button("Confirm and run").clicked();
+                });
+            });
+        if dismiss {
+            self.pending = None;
+        } else if start {
+            if let Some(req) = self.pending.take() {
+                self.launch(req);
+            }
+        }
     }
 
     fn cancel_action(&self) {
@@ -723,13 +712,20 @@ impl FlowApp {
                     .show(ui, |ui| {
                         // Settings are disabled while a task is running:
                         // edits would not take effect and only mislead.
-                        ui.add_enabled_ui(!self.running, |ui| {
+                        ui.add_enabled_ui(!self.running && !self.dialog_open(), |ui| {
                             ui.label("Root:");
                             ui.horizontal(|ui| {
                                 ui.text_edit_singleline(&mut self.root);
                                 if ui.button("Browse").clicked() {
                                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                                        self.root = path.display().to_string();
+                                        if let Some(value) = path.to_str() {
+                                            self.root = value.to_owned();
+                                        } else {
+                                            self.log(
+                                                "choose a UTF-8 directory name".into(),
+                                                LogLevel::Error,
+                                            );
+                                        }
                                     }
                                 }
                             });
@@ -739,6 +735,9 @@ impl FlowApp {
                             }
 
                             ui.checkbox(&mut self.dry_run, "Dry Run");
+                            ui.add_enabled_ui(!self.dry_run, |ui| {
+                                ui.checkbox(&mut self.save_report, "Save task log (.flow-reports)");
+                            });
 
                             ui.label("Codec:");
                             self.render_codec_mode_picker(ui, "codec_mode");
@@ -766,7 +765,7 @@ impl FlowApp {
                         ui.heading("Actions");
                         ui.separator();
 
-                        ui.add_enabled_ui(!self.running, |ui| {
+                        ui.add_enabled_ui(!self.running && !self.dialog_open(), |ui| {
                             for action in [
                                 AppAction::Sort,
                                 AppAction::Filter,
@@ -799,7 +798,7 @@ impl FlowApp {
 
                         ui.separator();
 
-                        ui.add_enabled_ui(!self.running, |ui| {
+                        ui.add_enabled_ui(!self.running && !self.dialog_open(), |ui| {
                             if ui
                                 .selectable_label(
                                     self.selected_action == AppAction::FullPipeline
@@ -834,7 +833,8 @@ impl FlowApp {
                     }
                 } else {
                     if ui
-                        .add(
+                        .add_enabled(
+                            !self.dialog_open(),
                             egui::Button::new(
                                 egui::RichText::new("Run").color(egui::Color32::WHITE),
                             )
@@ -922,6 +922,19 @@ impl FlowApp {
     }
 
     fn on_run_clicked(&mut self) {
+        if let Err(e) = utils::resolve_path(&self.root) {
+            self.log(e.to_string(), LogLevel::Error);
+            return;
+        }
+        if self.paths_root != self.root {
+            self.paths_root = self.root.clone();
+            self.compress_source.clear();
+            self.compress_output.clear();
+            self.preview_source.clear();
+            self.preview_output.clear();
+            self.index_scan_root.clear();
+            self.index_path.clear();
+        }
         match self.selected_action {
             AppAction::Compress | AppAction::FullPipeline => {
                 let src = if self.compress_source.is_empty() {
@@ -994,6 +1007,15 @@ impl FlowApp {
         }
     }
 
+    fn edit_source(ui: &mut egui::Ui, source: &mut String, output: &mut String, suffix: &str) {
+        let previous = source.clone();
+        if ui.text_edit_singleline(source).changed()
+            && *output == format!("{}{suffix}", previous.trim_end_matches('/'))
+        {
+            *output = format!("{}{suffix}", source.trim_end_matches('/'));
+        }
+    }
+
     fn render_compress_dialog(&mut self, ctx: &egui::Context) {
         if !self.show_compress_dialog {
             return;
@@ -1007,7 +1029,12 @@ impl FlowApp {
                     .max_height(ui.ctx().content_rect().height() * 0.8)
                     .show(ui, |ui| {
                         ui.label("Source directory:");
-                        ui.text_edit_singleline(&mut self.compress_source);
+                        Self::edit_source(
+                            ui,
+                            &mut self.compress_source,
+                            &mut self.compress_output,
+                            "_C",
+                        );
 
                         ui.label("Output directory:");
                         ui.text_edit_singleline(&mut self.compress_output);
@@ -1055,11 +1082,11 @@ impl FlowApp {
                                 if self.pipeline_pending {
                                     self.pipeline_pending = false;
                                     let out_dir = if self.compress_output.is_empty() {
-                                        format!(
-                                            "{}/{}_C",
-                                            self.root.trim_end_matches('/'),
-                                            crate::utils::sorted_dirs::MP4
-                                        )
+                                        if self.compress_source.is_empty() {
+                                            format!("{}/MP4", self.root.trim_end_matches('/'))
+                                        } else {
+                                            self.compress_source.clone()
+                                        }
                                     } else {
                                         self.compress_output.clone()
                                     };
@@ -1094,7 +1121,12 @@ impl FlowApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label("Source directory:");
-                ui.text_edit_singleline(&mut self.preview_source);
+                Self::edit_source(
+                    ui,
+                    &mut self.preview_source,
+                    &mut self.preview_output,
+                    "_tiny",
+                );
 
                 ui.label("Output directory:");
                 ui.text_edit_singleline(&mut self.preview_output);
@@ -1140,7 +1172,18 @@ impl FlowApp {
                     .max_height(ui.ctx().content_rect().height() * 0.8)
                     .show(ui, |ui| {
                         ui.label("Scan directory (leave empty for root):");
-                        ui.text_edit_singleline(&mut self.index_scan_root);
+                        let previous = self.index_scan_root.clone();
+                        if ui.text_edit_singleline(&mut self.index_scan_root).changed() {
+                            let auto = |scan: &str| {
+                                let base = std::path::Path::new(scan).file_name()?.to_str()?;
+                                Some(format!("{}/{}.b3", scan.trim_end_matches('/'), base))
+                            };
+                            if self.index_path.is_empty()
+                                || auto(&previous).as_ref() == Some(&self.index_path)
+                            {
+                                self.index_path = auto(&self.index_scan_root).unwrap_or_default();
+                            }
+                        }
 
                         ui.label("Index file path (auto-created if missing):");
                         ui.text_edit_singleline(&mut self.index_path);
@@ -1169,6 +1212,12 @@ impl FlowApp {
 
 impl eframe::App for FlowApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render(ui);
+    }
+}
+
+impl FlowApp {
+    fn render(&mut self, ui: &mut egui::Ui) {
         self.process_messages();
 
         self.render_top_bar(ui);
@@ -1177,10 +1226,198 @@ impl eframe::App for FlowApp {
         self.render_compress_dialog(ui.ctx());
         self.render_preview_dialog(ui.ctx());
         self.render_index_dialog(ui.ctx());
+        self.confirm_live(ui.ctx());
 
         if self.running {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+}
+
+impl Drop for FlowApp {
+    fn drop(&mut self) {
+        self.cancel_action();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::MetadataExt, path::Path, process::Command, sync::mpsc::channel};
+
+    fn selected(dir: &Path, action: AppAction) -> FlowApp {
+        let mut app = FlowApp::default();
+        app.root = dir.to_str().unwrap().to_owned();
+        app.encoder = EncoderType::SvtAv1;
+        app.selected_action = action;
+        app
+    }
+
+    fn execute(app: &FlowApp) -> Result<String, FlowError> {
+        let (tx, _rx) = channel();
+        FlowApp::execute(app.prepare()?, &tx, &Arc::default())
+    }
+
+    #[test]
+    fn headless_ui_renders_settings_and_live_plan_without_starting_work() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        for action in [
+            AppAction::FullPipeline,
+            AppAction::Preview,
+            AppAction::Index,
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = selected(dir.path(), action);
+            app.on_run_clicked();
+            let mut frame = ctx.run_ui(Default::default(), |ui| app.render(ui));
+            // No GPU backend consumes textures in this headless test.
+            frame.textures_delta.clear();
+            assert!(!frame.shapes.is_empty() && app.dialog_open() && !app.running);
+            if action == AppAction::FullPipeline {
+                app.show_compress_dialog = false;
+                app.dry_run = false;
+                app.start_action();
+                let mut frame = ctx.run_ui(Default::default(), |ui| app.render(ui));
+                // No GPU backend consumes textures in this headless test.
+                frame.textures_delta.clear();
+                assert!(!frame.shapes.is_empty() && app.pending.is_some() && !app.running);
+            }
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn changing_root_resets_all_derived_paths_and_live_needs_confirmation() {
+        let a = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let b = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        assert!(FlowApp::default().prepare().is_err());
+        let mut app = selected(a.path(), AppAction::Compress);
+        assert!(app.dry_run && app.keep_original && !app.save_report);
+        app.on_run_clicked();
+        app.show_compress_dialog = false;
+        app.preview_source = app.compress_source.clone();
+        app.index_scan_root = app.compress_output.clone();
+        app.index_path = format!("{}/old.b3", app.root);
+        app.root = b.path().to_str().unwrap().into();
+        app.on_run_clicked();
+        assert_eq!(Path::new(&app.compress_output), b.path().join("MP4_C"));
+        assert_eq!(Path::new(&app.compress_source), b.path().join("MP4"));
+        assert!(
+            app.preview_source.is_empty()
+                && app.index_scan_root.is_empty()
+                && app.index_path.is_empty()
+        );
+        app.cpu_limit = "0".into();
+        assert!(app.prepare().is_err());
+        app.cpu_limit.clear();
+        app.dry_run = false;
+        app.show_compress_dialog = false;
+        app.start_action();
+        assert!(app.pending.is_some() && !app.running);
+        assert_eq!(fs::read_dir(b.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn optional_report_is_private_skipped_during_dry_run_and_records_failure() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut app = selected(dir.path(), AppAction::Sort);
+        let reports = dir.path().join(".flow-reports");
+        fs::write(dir.path().join("example.mp4"), b"source").unwrap();
+        app.save_report = true;
+        execute(&app).unwrap();
+        assert!(!reports.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        app.dry_run = false;
+        fs::write(dir.path().join("MP4"), b"conflicting file").unwrap();
+        assert!(execute(&app).is_err());
+        let entry = fs::read_dir(&reports).unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.metadata().unwrap().mode() & 0o077, 0);
+        let log = fs::read_to_string(entry.path()).unwrap();
+        assert!(
+            log.contains("action=Sort") && log.contains("failed") && !log.contains(&app.root),
+            "{log}"
+        );
+        assert!(dir.path().join("example.mp4").exists());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and libsvtav1, FFprobe and b3sum"]
+    fn full_pipeline_is_repeatable_and_detects_changes_after_adding_a_file() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = dir.path();
+        let original = root.join("camera.mp4");
+        assert!(Command::new(utils::ffmpeg_bin())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=12:duration=4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "13"
+            ])
+            .arg(&original)
+            .status()
+            .unwrap()
+            .success());
+        let mut app = selected(root, AppAction::FullPipeline);
+        app.on_run_clicked();
+        app.index_scan_root = app.compress_output.clone();
+        let out = root.join("MP4_C");
+        let index = out.join("MP4_C.b3");
+        app.index_path = index.to_str().unwrap().into();
+        execute(&app).unwrap();
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+        assert!(original.exists());
+
+        app.dry_run = false;
+        execute(&app).unwrap();
+        let encoded = out.join("camera_av1.mp4");
+        assert!(encoded.exists() && root.join("MP4/camera.mp4").exists());
+        let baseline = fs::read_to_string(&index).unwrap();
+        let check = || {
+            Command::new(utils::b3sum_bin())
+                .arg("-c")
+                .arg(&index)
+                .current_dir(&out)
+                .output()
+                .unwrap()
+        };
+        assert!(check().status.success());
+        let old_inode = encoded.metadata().unwrap().ino();
+        execute(&app).unwrap();
+        assert_eq!(encoded.metadata().unwrap().ino(), old_inode);
+        assert_eq!(fs::read_to_string(&index).unwrap(), baseline);
+
+        fs::write(&encoded, b"changed media").unwrap();
+        fs::write(out.join("new file.bin"), b"new file").unwrap();
+        app.selected_action = AppAction::Index;
+        execute(&app).unwrap();
+        let after = fs::read_to_string(&index).unwrap();
+        assert!(after.starts_with(&baseline) && after.ends_with("  new file.bin\n"));
+        assert_eq!(after.lines().count(), 2);
+        let verification = check();
+        assert!(!verification.status.success());
+        let details = format!(
+            "{}{}",
+            String::from_utf8_lossy(&verification.stdout),
+            String::from_utf8_lossy(&verification.stderr)
+        );
+        assert!(
+            details
+                .lines()
+                .any(|line| line.contains("camera_av1.mp4") && line.contains("FAILED")),
+            "{details}"
+        );
+        assert!(details.contains("new file.bin: OK"), "{details}");
     }
 }

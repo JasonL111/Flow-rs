@@ -1,13 +1,15 @@
-use std::fs;
-use std::io::{BufRead, BufReader};
+use std::collections::HashSet;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{mpsc::Sender, Arc};
 
+use crate::compress::{ffmpeg_cmd, run_encoder, verify_output};
+use crate::error::FlowError;
 use crate::messages::UiMessage;
-use crate::probe::{ffprobe_bit_rate, ffprobe_video_info};
-use crate::utils::{self, sorted_dirs, TINY_TAG};
+use crate::probe::{ffprobe_video_info, OutputKind, INPUT_OPTIONS};
+use crate::process::check_cancel;
+use crate::storage::{self, Source};
+use crate::utils::{self, TINY_TAG};
 
 /// Floor for the VBR target bitrate (bits/s), mirroring the reference script.
 const MIN_TARGET_BITRATE: u64 = 300_000;
@@ -26,305 +28,39 @@ pub fn preview_all(
     tx: &std::sync::mpsc::Sender<UiMessage>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<u32, crate::error::FlowError> {
-    if !source_dir.exists() {
-        let _ = tx.send(UiMessage::Log(format!(
-            "missing folder: {}",
-            source_dir.display()
-        )));
-        return Ok(0);
-    }
-
-    let mut files = Vec::new();
-    for entry in walkdir::WalkDir::new(source_dir).sort_by_file_name() {
-        let Ok(entry) = entry else {
-            continue;
-        };
-
-        let path = entry.path();
-
-        if !path.is_file() {
-            continue;
-        }
-
-        let ext = path
-            .extension()
+    check_cancel(cancel)?;
+    storage::validate_output(output_dir)?;
+    let mut files = utils::iter_files(source_dir, utils::Scan::Compress, &[output_dir], cancel)?;
+    files.retain(|path| {
+        !path
+            .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
-            .to_lowercase();
-
-        if ext != "mp4" {
-            continue;
-        }
-
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-
-        // Skip temporary encoding files and our own preview outputs, so an
-        // output directory inside the source tree is never re-processed.
-        if stem.contains("_temp_") || stem.ends_with(TINY_TAG) {
-            continue;
-        }
-
-        // Skip LOW_QUALITY directory
-        if path
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy() == sorted_dirs::LOW)
-        {
-            continue;
-        }
-
-        files.push(path.to_path_buf());
-    }
-
-    let total = files.len() as u32;
-    let mut count: u32 = 0;
-
-    for (idx, file_path) in files.iter().enumerate() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(crate::error::FlowError::Cancelled);
-        }
-
-        match preview_file(
-            file_path,
-            output_dir,
-            device,
-            dry_run,
-            idx as u32 + 1,
-            total,
-            tx,
-            cancel,
-        ) {
-            Ok(true) => {
-                count += 1;
-            }
-            Ok(false) => {}
-            Err(crate::error::FlowError::Cancelled) => {
-                return Err(crate::error::FlowError::Cancelled);
-            }
-            Err(e) => {
-                let _ = tx.send(UiMessage::Log(format!(
-                    "preview error: {} ({})",
-                    file_path.display(),
-                    e
-                )));
-            }
-        }
-
-        let _ = tx.send(UiMessage::Progress {
-            current: idx as u32 + 1,
-            total,
-            detail: file_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-        });
-    }
-
-    Ok(count)
-}
-
-fn build_preview_cmd(
-    file_path: &Path,
-    device: &str,
-    out_w: u32,
-    out_h: u32,
-    target_bitrate: u64,
-    max_bitrate: u64,
-    output_path: &Path,
-) -> Vec<String> {
-    vec![
-        utils::ffmpeg_bin().to_string(),
-        "-y".to_string(),
-        "-hide_banner".to_string(),
-        "-nostdin".to_string(),
-        "-nostats".to_string(),
-        "-loglevel".to_string(),
-        "error".to_string(),
-        "-progress".to_string(),
-        "pipe:1".to_string(),
-        // Full hardware pipeline: VAAPI decode + scale + HEVC encode.
-        "-init_hw_device".to_string(),
-        format!("vaapi=va:{}", device),
-        "-filter_hw_device".to_string(),
-        "va".to_string(),
-        "-hwaccel".to_string(),
-        "vaapi".to_string(),
-        "-hwaccel_device".to_string(),
-        "va".to_string(),
-        "-hwaccel_output_format".to_string(),
-        "vaapi".to_string(),
-        "-i".to_string(),
-        file_path.to_string_lossy().to_string(),
-        "-map".to_string(),
-        "0:v:0".to_string(),
-        "-map".to_string(),
-        "0:a?".to_string(),
-        "-vf".to_string(),
-        format!("scale_vaapi=w={}:h={}:format=p010", out_w, out_h),
-        "-c:v".to_string(),
-        "hevc_vaapi".to_string(),
-        "-profile:v".to_string(),
-        "main10".to_string(),
-        "-rc_mode".to_string(),
-        "VBR".to_string(),
-        "-b:v".to_string(),
-        target_bitrate.to_string(),
-        "-maxrate".to_string(),
-        max_bitrate.to_string(),
-        "-g".to_string(),
-        "240".to_string(),
-        "-quality".to_string(),
-        "1".to_string(),
-        "-c:a".to_string(),
-        "copy".to_string(),
-        "-map_metadata".to_string(),
-        "0".to_string(),
-        "-map_chapters".to_string(),
-        "0".to_string(),
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-        utils::sanitize_cli_path(output_path)
-            .to_string_lossy()
-            .to_string(),
-    ]
-}
-
-/// Spawn ffmpeg, forward encode progress to the UI and capture the stderr
-/// tail for failure logs. Returns Ok(true) iff ffmpeg exited successfully.
-#[allow(clippy::too_many_arguments)]
-fn run_ffmpeg(
-    cmd: &[String],
-    temp_path: &Path,
-    total_us: u64,
-    file_index: u32,
-    file_total: u32,
-    filename: &str,
-    tx: &std::sync::mpsc::Sender<UiMessage>,
-    cancel: &Arc<AtomicBool>,
-) -> Result<bool, crate::error::FlowError> {
-    let mut child = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| crate::error::FlowError::Other(format!("ffmpeg spawn failed: {}", e)))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| crate::error::FlowError::Other("could not capture stdout".into()))?;
-    let stderr = child.stderr.take();
-
-    // Read stderr in background, keeping only last 50 lines
-    const STDERR_MAX_LINES: usize = 50;
-    let stderr_lines: Arc<std::sync::Mutex<Vec<String>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let stderr_lines_clone = stderr_lines.clone();
-    if let Some(stderr) = stderr {
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim().to_string();
-                if !trimmed.is_empty() {
-                    let mut buf = match stderr_lines_clone.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                    buf.push(trimmed);
-                    if buf.len() > STDERR_MAX_LINES {
-                        let excess = buf.len() - STDERR_MAX_LINES;
-                        buf.drain(0..excess);
-                    }
-                }
-            }
-        });
-    }
-
-    if total_us > 0 {
-        let _ = tx.send(UiMessage::FileProgress {
-            file_idx: file_index,
-            file_total,
-            ts_us: 0,
-            total_us,
-            filename: filename.to_string(),
-        });
-    }
-
-    let mut last_progress_ts: u64 = 0;
-    let reader = BufReader::new(stdout);
-
-    for line in reader.lines() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(temp_path);
-            return Err(crate::error::FlowError::Cancelled);
-        }
-
-        let line = line.unwrap_or_default();
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if let Some(ts_str) = trimmed.strip_prefix("out_time_us=") {
-            let ts: u64 = ts_str.parse().unwrap_or(0);
-            if total_us > 0 {
-                let min_interval = (total_us / 200).max(50_000);
-                if ts - last_progress_ts >= min_interval {
-                    last_progress_ts = ts;
-                    let _ = tx.send(UiMessage::FileProgress {
-                        file_idx: file_index,
-                        file_total,
-                        ts_us: ts,
-                        total_us,
-                        filename: filename.to_string(),
-                    });
-                }
-            }
-        } else if trimmed == "progress=end" && total_us > 0 {
-            let _ = tx.send(UiMessage::FileProgress {
-                file_idx: file_index,
-                file_total,
-                ts_us: total_us,
-                total_us,
-                filename: filename.to_string(),
-            });
-        }
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| crate::error::FlowError::Other(format!("ffmpeg wait failed: {}", e)))?;
-
-    if total_us > 0 {
-        let _ = tx.send(UiMessage::FileProgress {
-            file_idx: file_index,
-            file_total,
-            ts_us: total_us,
-            total_us,
-            filename: filename.to_string(),
-        });
-    }
-
-    if status.success() {
-        return Ok(true);
-    }
-
-    if let Ok(lines) = stderr_lines.lock() {
-        if lines.is_empty() {
-            let _ = tx.send(UiMessage::Log(format!(
-                "ffmpeg failed (exit code: {})",
-                status.code().map_or("N/A".into(), |c| c.to_string())
+            .ends_with(TINY_TAG)
+    });
+    let mut planned = HashSet::new();
+    for file in &files {
+        check_cancel(cancel)?;
+        let dest = utils::tiny_companion_path(file, output_dir);
+        if !planned.insert(dest.clone()) {
+            return Err(FlowError::Other(format!(
+                "multiple inputs share preview path: {}",
+                dest.display()
             )));
-        } else {
-            for line in lines.iter() {
-                let _ = tx.send(UiMessage::Log(line.clone()));
-            }
         }
     }
-
-    Ok(false)
+    crate::pipeline::run_batch(
+        "preview",
+        files,
+        dry_run,
+        tx,
+        cancel,
+        |path, current, total| {
+            preview_file(
+                path, output_dir, device, dry_run, current, total, tx, cancel,
+            )
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -335,192 +71,133 @@ fn preview_file(
     dry_run: bool,
     file_index: u32,
     file_total: u32,
-    tx: &std::sync::mpsc::Sender<UiMessage>,
-    cancel: &Arc<AtomicBool>,
-) -> Result<bool, crate::error::FlowError> {
+    tx: &Sender<UiMessage>,
+    cancel: &AtomicBool,
+) -> Result<bool, FlowError> {
     let output_path = utils::tiny_companion_path(file_path, output_dir);
-
-    // Skip early if a finished preview already exists in the destination
-    // directory. This runs before any ffprobe call so a re-scan over an
-    // already-previewed tree is cheap, and it also makes Dry Run reflect
-    // what a real run would actually do.
-    if output_path.exists() {
+    if utils::existing_output(&output_path)? {
         let _ = tx.send(UiMessage::Log(format!(
             "skipped: {} (preview exists: {})",
             file_path.display(),
-            output_path.file_name().unwrap_or_default().to_string_lossy()
+            output_path.display()
         )));
         return Ok(false);
     }
-
-    let info = ffprobe_video_info(file_path);
-
-    if !info.probed_ok {
-        let _ = tx.send(UiMessage::Log(format!(
-            "skipped: {} (ffprobe failed, cannot determine video info)",
-            file_path.display()
-        )));
-        return Ok(false);
-    }
-
-    // Landscape -> 1920x1080, portrait -> 1080x1920. Square and unknown
-    // dimensions are treated as landscape.
-    let (out_w, out_h) = match (info.width, info.height) {
-        (Some(w), Some(h)) if h > w => (1080u32, 1920u32),
-        _ => (1920u32, 1080u32),
+    let source = Source::open(file_path)?;
+    let input = source.child_path();
+    let info = ffprobe_video_info(&input, cancel)?;
+    let (out_w, out_h) = if info.video.height > info.video.width {
+        (1080, 1920)
+    } else {
+        (1920, 1080)
     };
-
-    let Some(bitrate) = ffprobe_bit_rate(file_path) else {
-        let _ = tx.send(UiMessage::Log(format!(
-            "skipped: {} (cannot read bitrate)",
-            file_path.display()
-        )));
-        return Ok(false);
-    };
-
+    let bitrate = info
+        .bit_rate
+        .ok_or_else(|| FlowError::Other("cannot read bitrate".into()))?;
     let target_bitrate = (bitrate / TARGET_DIVISOR).max(MIN_TARGET_BITRATE);
     let max_bitrate = (bitrate / MAX_DIVISOR).max(target_bitrate);
-
-    let filename = file_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-
-    if dry_run {
-        let _ = tx.send(UiMessage::Log(format!(
-            "would preview: {} -> {} ({}x{}, target {}k, max {}k)",
-            file_path.display(),
-            output_path.display(),
-            out_w,
-            out_h,
-            target_bitrate / 1000,
-            max_bitrate / 1000
-        )));
-        return Ok(true);
-    }
-
-    let (original_size, atime_ns, mtime_ns) = match fs::metadata(file_path) {
-        Ok(m) => {
-            use std::os::unix::fs::MetadataExt;
-            (m.len(), m.atime_nsec(), m.mtime_nsec())
-        }
-        Err(e) => {
-            let _ = tx.send(UiMessage::Log(format!(
-                "failed: {} ({})",
-                file_path.display(),
-                e
-            )));
-            return Ok(false);
-        }
-    };
-
-    fs::create_dir_all(output_dir)
-        .map_err(|e| crate::error::FlowError::Other(format!("mkdir failed: {}", e)))?;
-
-    // Create temp file
-    let prefix = format!(
-        "{}_temp_",
-        file_path.file_stem().unwrap_or_default().to_string_lossy()
-    );
-    let temp_path = {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(&prefix).suffix(".mp4");
-        builder
-            .tempfile_in(output_dir)
-            .map_err(|e| crate::error::FlowError::Other(format!("tempfile failed: {}", e)))?
-            .into_temp_path()
-    };
-
-    let cmd = build_preview_cmd(
-        file_path,
-        device,
-        out_w,
-        out_h,
-        target_bitrate,
-        max_bitrate,
-        &temp_path,
-    );
-    let total_us = utils::ffmpeg_total_us(info.duration);
-
+    source.check()?;
+    check_cancel(cancel)?;
     let _ = tx.send(UiMessage::Log(format!(
-        "previewing: {} ({}x{}, src {} kbps, target {}k, max {}k)",
+        "{}: {} -> {} ({out_w}x{out_h}, target {}k, max {}k)",
+        if dry_run {
+            "would preview"
+        } else {
+            "previewing"
+        },
         file_path.display(),
-        out_w,
-        out_h,
-        bitrate / 1000,
+        output_path.display(),
         target_bitrate / 1000,
         max_bitrate / 1000
     )));
+    if dry_run {
+        return Ok(true);
+    }
 
-    let ok = run_ffmpeg(
-        &cmd,
-        &temp_path,
-        total_us,
+    storage::ensure_dir(output_dir)?;
+    let temp = storage::temp_file(output_dir, ".mp4")?;
+    let mut cmd = ffmpeg_cmd(None)?;
+    cmd.arg("-init_hw_device")
+        .arg(format!("vaapi=va:{device}"))
+        .args([
+            "-filter_hw_device",
+            "va",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_device",
+            "va",
+            "-hwaccel_output_format",
+            "vaapi",
+        ])
+        .args(INPUT_OPTIONS)
+        .arg("-i")
+        .arg(&input)
+        .args(["-map", "0:v:0", "-map", "0:a?", "-vf"])
+        .arg(format!("scale_vaapi=w={out_w}:h={out_h}:format=p010"))
+        .args([
+            "-c:v",
+            "hevc_vaapi",
+            "-profile:v",
+            "main10",
+            "-rc_mode",
+            "VBR",
+            "-b:v",
+        ])
+        .arg(target_bitrate.to_string())
+        .arg("-maxrate")
+        .arg(max_bitrate.to_string())
+        .args([
+            "-g",
+            "240",
+            "-quality",
+            "1",
+            "-c:a",
+            "copy",
+            "-map_metadata",
+            "0",
+            "-map_chapters",
+            "0",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(&temp);
+    run_encoder(
+        &mut cmd,
+        file_path,
+        info.duration,
         file_index,
         file_total,
-        &filename,
         tx,
         cancel,
     )?;
-
-    if !ok {
-        let _ = fs::remove_file(&temp_path);
-        let _ = tx.send(UiMessage::Log(format!("failed: {}", file_path.display())));
-        return Ok(false);
-    }
-
-    let temp_size = fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
-
-    if temp_size == 0 {
-        let _ = fs::remove_file(&temp_path);
-        let _ = tx.send(UiMessage::Log(format!(
-            "failed: {} (zero-size output)",
-            file_path.display()
-        )));
-        return Ok(false);
-    }
-
-    let (dur_ok, dst_dur) = utils::verify_duration(info.duration, &temp_path);
-    if !dur_ok {
-        let _ = fs::remove_file(&temp_path);
-        let _ = tx.send(UiMessage::Log(format!(
-            "failed: {} (duration mismatch: src={:.3}s out={:?})",
-            file_path.display(),
-            info.duration.unwrap_or(0.0),
-            dst_dur
-        )));
-        return Ok(false);
-    }
-
-    temp_path
-        .persist(&output_path)
-        .map_err(|e| crate::error::FlowError::Other(format!("persist failed: {}", e)))?;
-    utils::restore_timestamps(&output_path, atime_ns, mtime_ns);
-
+    let size = verify_output(&temp, &info, OutputKind::Preview(out_w, out_h), cancel)?;
+    temp.restore_timestamps(source.metadata())?;
+    source.check()?;
+    check_cancel(cancel)?;
+    storage::publish(temp, &output_path)?;
     let _ = tx.send(UiMessage::Log(format!(
-        "previewed: {} -> {} ({}B -> {}B)",
+        "previewed: {} -> {} ({}B -> {size}B)",
         file_path.display(),
         output_path.display(),
-        original_size,
-        temp_size
+        source.metadata().len()
     )));
-
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::process::Command;
 
-    /// End-to-end encode test. Skipped silently unless a VAAPI device and
-    /// ffmpeg are both available on the host.
+    /// Run explicitly with the VAAPI integration suite on supported hardware.
     #[test]
+    #[ignore = "requires /dev/dri/renderD128 and FFmpeg with VAAPI"]
     fn preview_all_encodes_landscape_and_portrait() {
         let device = "/dev/dri/renderD128";
-        if !Path::new(device).exists() {
-            return;
-        }
+        assert!(Path::new(device).exists());
 
         let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
         fs::create_dir_all(&base).unwrap();
@@ -556,16 +233,12 @@ mod tests {
                 ])
                 .arg(src.join(format!("{}.mp4", name)))
                 .status();
-            match status {
-                Ok(s) if s.success() => {}
-                _ => return, // ffmpeg/libx264 unavailable: skip
-            }
+            assert!(status.unwrap().success());
         }
 
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let n = preview_all(&src, &out, device, false, &tx, &cancel)
-            .expect("preview_all failed");
+        let n = preview_all(&src, &out, device, false, &tx, &cancel).expect("preview_all failed");
         drop(tx);
         let logs: Vec<String> = rx
             .iter()
@@ -581,15 +254,15 @@ mod tests {
         assert!(landscape.exists(), "logs: {:?}", logs);
         assert!(portrait.exists(), "logs: {:?}", logs);
 
-        let li = ffprobe_video_info(&landscape);
-        assert_eq!(li.width, Some(1920));
-        assert_eq!(li.height, Some(1080));
-        assert_eq!(li.video_codec.as_deref(), Some("hevc"));
+        let li = ffprobe_video_info(&landscape, &cancel).unwrap();
+        assert_eq!(li.video.width, 1920);
+        assert_eq!(li.video.height, 1080);
+        assert_eq!(li.video.codec_name, "hevc");
 
-        let pi = ffprobe_video_info(&portrait);
-        assert_eq!(pi.width, Some(1080));
-        assert_eq!(pi.height, Some(1920));
-        assert_eq!(pi.video_codec.as_deref(), Some("hevc"));
+        let pi = ffprobe_video_info(&portrait, &cancel).unwrap();
+        assert_eq!(pi.video.width, 1080);
+        assert_eq!(pi.video.height, 1920);
+        assert_eq!(pi.video.codec_name, "hevc");
 
         // Re-run must be idempotent: existing previews are skipped.
         let (tx2, _rx2) = std::sync::mpsc::channel();
@@ -617,6 +290,32 @@ mod tests {
     }
 
     #[test]
+    fn preview_rejects_flattened_name_collisions_before_creating_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("output");
+        for sub in ["one", "two"] {
+            let nested = dir.path().join(sub);
+            fs::create_dir(&nested).unwrap();
+            fs::write(nested.join("same.mp4"), b"sample").unwrap();
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        for dry_run in [true, false] {
+            let err = preview_all(
+                dir.path(),
+                &out,
+                "/dev/dri/renderD128",
+                dry_run,
+                &tx,
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("multiple inputs"));
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
     fn preview_all_dry_run_writes_nothing() {
         let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
         fs::create_dir_all(&base).unwrap();
@@ -631,8 +330,8 @@ mod tests {
 
         let (tx, _rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let n = preview_all(&src, &out, "/dev/dri/renderD128", true, &tx, &cancel).unwrap();
-        assert_eq!(n, 0);
+        let result = preview_all(&src, &out, "/dev/dri/renderD128", true, &tx, &cancel);
+        assert!(matches!(result, Err(FlowError::Other(_))));
         assert!(!out.exists());
     }
 }

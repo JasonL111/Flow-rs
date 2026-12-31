@@ -9,6 +9,9 @@ mod messages;
 mod pipeline;
 mod preview;
 mod probe;
+mod process;
+mod report;
+mod storage;
 mod utils;
 
 use eframe::NativeOptions;

@@ -1,233 +1,373 @@
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::Value;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct VideoInfo {
-    pub probed_ok: bool,
-    pub duration: Option<f64>,
-    pub video_codec: Option<String>,
-    #[serde(default)]
-    pub width: Option<i64>,
-    #[serde(default)]
-    pub height: Option<i64>,
-    pub pix_fmt: Option<String>,
+use crate::error::FlowError;
+use crate::process::{self, Profile};
+use crate::utils;
+
+// Only the local media containers supported by the app. In particular, do not
+// let a playlist masquerading as an MP4 trigger reads of secondary resources.
+pub const INPUT_OPTIONS: &[&str] = &[
+    "-protocol_whitelist",
+    "file,pipe",
+    "-format_whitelist",
+    "mov,matroska,webm,mpegts,avi",
+];
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct Stream {
+    codec_type: String,
+    pub codec_name: String,
+    pub width: u32,
+    pub height: u32,
+    pix_fmt: String,
     pub color_primaries: Option<String>,
     pub color_transfer: Option<String>,
     pub color_space: Option<String>,
     pub color_range: Option<String>,
-    #[serde(default)]
-    pub stream_count: usize,
-    #[serde(default)]
-    pub has_data_streams: bool,
+    duration: Value,
+    bit_rate: Value,
+    disposition: Value,
+    tags: Value,
 }
 
-use crate::utils;
+impl Stream {
+    pub fn is_10bit(&self) -> bool {
+        let pix = self.pix_fmt.to_lowercase();
+        pix.contains("10le") || pix.ends_with("10be") || pix.ends_with("p10")
+    }
 
-pub fn ffprobe_duration(file_path: &Path) -> Option<f64> {
-    let safe_path = utils::sanitize_cli_path(file_path);
-    let output = Command::new(utils::ffprobe_bin())
-        .args([
-            "-v",
-            "error",
+    fn duration_matches(&self, other: &Self) -> bool {
+        match duration(&self.duration) {
+            Some(src) => {
+                duration(&other.duration).is_some_and(|dst| utils::verify_duration(src, dst))
+            }
+            None => true, // format duration is always required
+        }
+    }
+
+    fn preserves_video_metadata(&self, other: &Self) -> bool {
+        let color_matches = |src: &Option<String>, dst: &Option<String>| {
+            matches!(
+                src.as_deref(),
+                None | Some("" | "unknown" | "unspecified" | "reserved")
+            ) || src == dst
+        };
+        (!self.is_10bit() || other.is_10bit())
+            && color_matches(&self.color_primaries, &other.color_primaries)
+            && color_matches(&self.color_transfer, &other.color_transfer)
+            && color_matches(&self.color_space, &other.color_space)
+            && color_matches(&self.color_range, &other.color_range)
+    }
+
+    fn copied_track_matches(&self, other: &Self) -> bool {
+        !self.codec_name.is_empty()
+            && self.codec_type == other.codec_type
+            && self.codec_name == other.codec_name
+            && self.duration_matches(other)
+            && self.tags == other.tags
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Probe {
+    format: Value,
+    streams: Vec<Stream>,
+    #[serde(default)]
+    chapters: Vec<Value>,
+}
+
+#[derive(Debug)]
+pub struct VideoInfo {
+    pub duration: f64,
+    pub bit_rate: Option<u64>,
+    pub video: Stream,
+    audio: Vec<Stream>,
+    subtitles: Vec<Stream>,
+    extra: Vec<Stream>,
+    chapters: Vec<Value>,
+}
+
+fn duration(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| n.is_finite() && *n > 0.0)
+}
+
+fn bit_rate(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| *n > 0)
+}
+
+fn parse_video_info(bytes: &[u8]) -> Result<VideoInfo, FlowError> {
+    let data: Probe = serde_json::from_slice(bytes)
+        .map_err(|e| FlowError::Other(format!("invalid ffprobe JSON: {e}")))?;
+    let duration = duration(&data.format["duration"])
+        .ok_or_else(|| FlowError::Other("missing or invalid media duration".into()))?;
+    let mut video = None;
+    let mut audio = Vec::new();
+    let mut subtitles = Vec::new();
+    let mut extra = Vec::new();
+    for stream in data.streams {
+        match stream.codec_type.as_str() {
+            "video" if video.is_none() => video = Some(stream),
+            "audio" => audio.push(stream),
+            "subtitle" => subtitles.push(stream),
+            _ => extra.push(stream),
+        }
+    }
+    let video = video
+        .filter(|v| {
+            !v.codec_name.is_empty()
+                && v.width > 0
+                && v.height > 0
+                && v.disposition["attached_pic"].as_i64().unwrap_or(0) == 0
+        })
+        .ok_or_else(|| FlowError::Other("missing or unsupported primary video track".into()))?;
+    let bit_rate = bit_rate(&video.bit_rate).or_else(|| bit_rate(&data.format["bit_rate"]));
+    Ok(VideoInfo {
+        duration,
+        bit_rate,
+        video,
+        audio,
+        subtitles,
+        extra,
+        chapters: data.chapters,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum OutputKind {
+    Compress,
+    Preview(u32, u32),
+    Remux,
+}
+
+impl VideoInfo {
+    /// Only the primary video, audio, and subtitle streams are mapped into
+    /// AV1 outputs. Never discard a source containing anything else.
+    pub fn requires_original(&self) -> bool {
+        !self.extra.is_empty()
+    }
+
+    pub fn verify_output(&self, dst: &Self, kind: OutputKind) -> Result<(), FlowError> {
+        if !utils::verify_duration(self.duration, dst.duration)
+            || !self.video.duration_matches(&dst.video)
+        {
+            return Err(FlowError::Other(format!(
+                "duration mismatch: source {:.3}s, output {:.3}s (including video check)",
+                self.duration, dst.duration
+            )));
+        }
+
+        let same_tracks = |a: &[Stream], b: &[Stream]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(s, d)| s.copied_track_matches(d))
+        };
+        let (codec, width, height) = match kind {
+            OutputKind::Compress => ("av1", self.video.width, self.video.height),
+            OutputKind::Preview(w, h) => ("hevc", w, h),
+            OutputKind::Remux => (
+                self.video.codec_name.as_str(),
+                self.video.width,
+                self.video.height,
+            ),
+        };
+        let size = (dst.video.width, dst.video.height);
+        let rotated = matches!(kind, OutputKind::Compress) && size == (height, width);
+        if dst.video.codec_name != codec
+            || (size != (width, height) && !rotated)
+            || (!matches!(kind, OutputKind::Preview(..))
+                && !self.video.preserves_video_metadata(&dst.video))
+            || !same_tracks(&self.audio, &dst.audio)
+            || (!matches!(kind, OutputKind::Preview(..))
+                && !same_tracks(&self.subtitles, &dst.subtitles))
+            || (matches!(kind, OutputKind::Remux) && !same_tracks(&self.extra, &dst.extra))
+            || self.chapters != dst.chapters
+        {
+            return Err(FlowError::Other(
+                "output video, tracks or chapters do not match".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn probe(file_path: &Path, cancel: &AtomicBool, args: &[&str]) -> Result<Vec<u8>, FlowError> {
+    let mut cmd = Command::new(utils::ffprobe_bin());
+    cmd.args(["-v", "error"])
+        .args(INPUT_OPTIONS)
+        .args(args)
+        .arg(utils::sanitize_cli_path(file_path));
+    let output = process::run(&mut cmd, cancel, Profile::Probe)?;
+    if !output.status.success() {
+        return Err(FlowError::Other(format!(
+            "ffprobe failed for {}: {}",
+            file_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+pub fn ffprobe_duration(file_path: &Path, cancel: &AtomicBool) -> Result<f64, FlowError> {
+    let out = probe(
+        file_path,
+        cancel,
+        &[
             "-show_entries",
             "format=duration",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(safe_path)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.trim().parse::<f64>().ok()
+        ],
+    )?;
+    String::from_utf8_lossy(&out)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .ok_or_else(|| FlowError::Other(format!("invalid duration for {}", file_path.display())))
 }
 
-pub fn ffprobe_video_codec(file_path: &Path) -> Option<String> {
-    let safe_path = utils::sanitize_cli_path(file_path);
-    let output = Command::new(utils::ffprobe_bin())
-        .args([
-            "-v",
-            "error",
+pub fn ffprobe_video_codec(file_path: &Path, cancel: &AtomicBool) -> Result<String, FlowError> {
+    let out = probe(
+        file_path,
+        cancel,
+        &[
             "-select_streams",
             "v:0",
             "-show_entries",
             "stream=codec_name",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(safe_path)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
+        ],
+    )?;
+    let name = String::from_utf8_lossy(&out).trim().to_lowercase();
+    if name.is_empty() {
+        return Err(FlowError::Other(format!(
+            "no video codec for {}",
+            file_path.display()
+        )));
     }
-
-    let codec = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .to_lowercase();
-    if codec.is_empty() {
-        None
-    } else {
-        Some(codec)
-    }
+    Ok(name)
 }
 
-/// Verify that a file is a parseable media container by running
-/// `ffprobe -v error` against it. Returns true iff ffprobe exits 0.
-pub fn ffprobe_container_ok(file_path: &Path) -> bool {
-    let safe_path = utils::sanitize_cli_path(file_path);
-    Command::new(utils::ffprobe_bin())
-        .args(["-v", "error"])
-        .arg(safe_path)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+pub fn ffprobe_video_info(file_path: &Path, cancel: &AtomicBool) -> Result<VideoInfo, FlowError> {
+    let out = probe(file_path, cancel, &[
+        "-show_entries",
+        "format=duration,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,color_space,color_range,color_transfer,color_primaries,bit_rate,duration:stream_disposition=attached_pic:stream_tags=language,title:chapter=start_time,end_time:chapter_tags=title",
+        "-of", "json",
+    ])?;
+    parse_video_info(&out)
 }
 
-/// Read the source bitrate in bits/s: video stream bit_rate first,
-/// falling back to the container format bit_rate when the stream does
-/// not report one.
-pub fn ffprobe_bit_rate(file_path: &Path) -> Option<u64> {
-    fn parse_bit_rate(output: std::process::Output) -> Option<u64> {
-        if !output.status.success() {
-            return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn clip(codec: &str, duration: Value) -> Value {
+        json!({
+            "format": {"duration": duration, "bit_rate": "6000000"},
+            "streams": [{"codec_name":codec, "codec_type":"video",
+                "width":320,"height":180,"duration":"4.000000","pix_fmt":"yuv420p"}]
+        })
+    }
+
+    fn parse(input: &Value) -> Result<VideoInfo, FlowError> {
+        parse_video_info(input.to_string().as_bytes())
+    }
+
+    #[test]
+    fn ffprobe_string_and_numeric_durations_are_verified() {
+        let src = parse(&clip("h264", json!("4.000000"))).unwrap();
+        assert_eq!(src.duration, 4.0);
+        let mut out = parse(&clip("av1", json!(4))).unwrap();
+        src.verify_output(&out, OutputKind::Compress).unwrap();
+        out.duration = 1.0;
+        assert!(src.verify_output(&out, OutputKind::Compress).is_err());
+        out.duration = 4.0;
+        out.video.duration = json!("1.000000");
+        assert!(src.verify_output(&out, OutputKind::Compress).is_err());
+        for v in [
+            json!(null),
+            json!("N/A"),
+            json!(0),
+            json!(-1),
+            json!("NaN"),
+            json!("inf"),
+        ] {
+            assert!(parse(&clip("av1", v)).is_err());
         }
-        let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if s.is_empty() || s == "N/A" {
-            return None;
-        }
-        s.parse::<u64>().ok()
+        let mut missing = clip("h264", json!(4));
+        missing["format"]
+            .as_object_mut()
+            .unwrap()
+            .remove("duration");
+        assert!(parse(&missing).is_err());
+        assert!(!utils::verify_duration(f64::NAN, 1.0));
+        assert!(!utils::verify_duration(1.0, f64::INFINITY));
+        assert!(!utils::verify_duration(1.0, 0.5));
+        assert!(utils::verify_duration(4.0, 4.05));
+        assert!(!utils::verify_duration(4.0, 4.11));
     }
 
-    let safe_path = utils::sanitize_cli_path(file_path);
-    let stream_out = Command::new(utils::ffprobe_bin())
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=bit_rate",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(&safe_path)
-        .output()
-        .ok()?;
-    if let Some(b) = parse_bit_rate(stream_out) {
-        return Some(b);
-    }
-
-    let fmt_out = Command::new(utils::ffprobe_bin())
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=bit_rate",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(&safe_path)
-        .output()
-        .ok()?;
-    parse_bit_rate(fmt_out)
-}
-
-impl VideoInfo {
-    pub fn is_10bit(&self) -> bool {
-        let pix = self.pix_fmt.as_deref().unwrap_or("").to_lowercase();
-        pix.ends_with("10le")
-            || pix.ends_with("10be")
-            || pix.ends_with("p10")
-            || pix.contains("10le")
-    }
-}
-
-pub fn ffprobe_video_info(file_path: &Path) -> VideoInfo {
-    let safe_path = utils::sanitize_cli_path(file_path);
-    let output = match Command::new(utils::ffprobe_bin())
-        .args([
-            "-v",
-            "error",
-            "-show_format",
-            "-show_streams",
-            "-of",
-            "json",
-        ])
-        .arg(safe_path)
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return VideoInfo::default(),
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let data: serde_json::Value = match serde_json::from_str(&stdout) {
-        Ok(v) => v,
-        Err(_) => return VideoInfo::default(),
-    };
-
-    let mut info = VideoInfo {
-        probed_ok: true,
-        ..Default::default()
-    };
-
-    if let Some(fmt) = data.get("format") {
-        if let Some(dur) = fmt.get("duration").and_then(|v| v.as_f64()) {
-            info.duration = Some(dur);
+    #[test]
+    fn unmapped_streams_force_retention_and_are_required_for_remux() {
+        let base = clip("h264", json!("4.0"));
+        let regular = parse(&base).unwrap();
+        assert!(!regular.requires_original());
+        for kind in ["video", "data", "attachment", "unknown"] {
+            let mut input = base.clone();
+            input["streams"].as_array_mut().unwrap().push(json!({
+                "codec_name":"extra", "codec_type":kind
+            }));
+            let source = parse(&input).unwrap();
+            assert!(source.requires_original());
+            assert!(source.verify_output(&regular, OutputKind::Remux).is_err());
+            source.verify_output(&source, OutputKind::Remux).unwrap();
         }
     }
 
-    if let Some(streams) = data.get("streams").and_then(|v| v.as_array()) {
-        info.stream_count = streams.len();
-        info.has_data_streams = streams
-            .iter()
-            .any(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("data"));
+    #[test]
+    fn static_color_metadata_and_ten_bit_depth_are_required_for_compression() {
+        let mut input = clip("h264", json!("4.0"));
+        input["streams"][0]["color_primaries"] = json!("bt2020");
+        input["streams"][0]["pix_fmt"] = json!("yuv420p10le");
+        let src = parse(&input).unwrap();
+        let mut out = parse(&clip("av1", json!(4))).unwrap();
+        assert!(src.verify_output(&out, OutputKind::Compress).is_err());
+        out.video.pix_fmt = "yuv420p10le".into();
+        assert!(src.verify_output(&out, OutputKind::Compress).is_err());
+        out.video.color_primaries = Some("bt2020".into());
+        src.verify_output(&out, OutputKind::Compress).unwrap();
+    }
 
-        for stream in streams {
-            if stream.get("codec_type").and_then(|v| v.as_str()) == Some("video")
-                && info.video_codec.is_none()
-            {
-                info.video_codec = stream
-                    .get("codec_name")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_lowercase());
-                info.width = stream.get("width").and_then(|v| v.as_i64());
-                info.height = stream.get("height").and_then(|v| v.as_i64());
-                info.pix_fmt = stream
-                    .get("pix_fmt")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                info.color_primaries =
-                    sanitize_color(stream.get("color_primaries").and_then(|v| v.as_str()));
-                info.color_transfer =
-                    sanitize_color(stream.get("color_transfer").and_then(|v| v.as_str()));
-                info.color_space =
-                    sanitize_color(stream.get("color_space").and_then(|v| v.as_str()));
-                info.color_range =
-                    sanitize_color(stream.get("color_range").and_then(|v| v.as_str()));
-            }
+    #[test]
+    fn missing_audio_subtitles_or_chapters_prevent_commit() {
+        let dst = parse(&clip("av1", json!("4.0"))).unwrap();
+        for kind in ["audio", "subtitle"] {
+            let mut input = clip("h264", json!(4.0));
+            input["streams"].as_array_mut().unwrap().push(json!({
+                "codec_name":"copied", "codec_type":kind
+            }));
+            assert!(parse(&input)
+                .unwrap()
+                .verify_output(&dst, OutputKind::Compress)
+                .is_err());
         }
+        let mut input = clip("h264", json!(4.0));
+        input["chapters"] = json!([{"start_time":"0", "end_time":"4.000000"}]);
+        assert!(parse(&input)
+            .unwrap()
+            .verify_output(&dst, OutputKind::Compress)
+            .is_err());
     }
-
-    info
-}
-
-fn sanitize_color(value: Option<&str>) -> Option<String> {
-    let val = value.unwrap_or("");
-    if val.is_empty() {
-        return None;
-    }
-    let lowered = val.to_lowercase();
-    if lowered == "unknown" || lowered == "unspecified" || lowered == "reserved" {
-        return None;
-    }
-    Some(val.to_string())
 }

@@ -2,28 +2,28 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-一款 Linux 桌面工具，用于对视频文件进行分类、筛选，并压缩为 AV1 — 自带 BLAKE3 去重索引。
-
-基于 [egui](https://github.com/emilk/egui) 与 [eframe](https://github.com/emilk/egui) 构建。
+Flow 是一款 Linux 桌面工具，用于整理视频、转码 AV1、生成 HEVC 预览和维护 BLAKE3 完整性校验基线。界面基于 [egui](https://github.com/emilk/egui) 与 [eframe](https://github.com/emilk/egui) 构建。
 
 ## 功能特性
 
-- **分类（Sort）** — 按扩展名将文件整理到 `MP4/`、`PREVIEW/`、`OTHER/` 目录
-- **筛选（Filter）** — 将低质量视频（时长 ≤ 3 秒）隔离至 `LOW_QUALITY/`
-- **压缩（Compress）** — 通过 VAAPI（硬件）或 SVT-AV1（软件）将视频转码为 AV1，保留 10-bit 位深、静态颜色元数据（原色/传输/色彩空间/范围）与时间戳
-- **预览（Preview）** — 通过 VAAPI（硬件解码 + 编码）生成 1080p 小型 HEVC 预览：横屏 1920×1080 / 竖屏 1080×1920，VBR 目标码率 = 源码率 / 20、最大码率 = 源码率 / 6，音频直接复制，输出文件带 `_tiny` 后缀
-- **索引（Index）** — 为去重创建 BLAKE3 哈希索引
-- **完整流水线（Full Pipeline）** — 一键依次执行全部步骤
+| 操作 | 说明 |
+|---|---|
+| **Sort** | 递归分类，将 MP4 文件移入 `MP4/`、LRF 文件移入 `PREVIEW/`，其余符合条件的文件移入 `OTHER/` |
+| **Filter** | 将时长不超过 3 秒的视频移入 `LOW_QUALITY/` |
+| **Compress** | 用 VAAPI 或 SVT-AV1 将符合条件的 MP4 转码为 AV1，支持保留 10-bit 位深、静态颜色元数据和文件时间戳 |
+| **Preview** | 用 VAAPI 生成 `_tiny.mp4` HEVC Main10 预览，横屏 1920×1080，竖屏 1080×1920，音频直接复制 |
+| **Index** | 向 `.b3` 校验清单添加新文件 |
+| **Full Pipeline** | Sort → 在 `MP4/` 内执行 Filter → Compress → Index。Preview 需单独运行 |
 
 ## 前置依赖
 
 | 依赖 | 用途 | 安装 |
 |---|---|---|
-| **ffmpeg** / **ffprobe** | 视频转码与探测 | `sudo apt install ffmpeg` |
-| **b3sum** | BLAKE3 文件哈希 | `cargo install b3sum` |
-| **qt-faststart** | 无损 MP4 faststart 重封装（仅在启用 **Fast Start MP4** 且转码未达到压缩比阈值时使用） | 从 `ffmpeg/tools/qt-faststart.c` 编译（在 ffmpeg 源码树中执行 `make qt-faststart`），安装到 `/usr/bin` 或 `/usr/local/bin`，或任意 PATH 路径 |
+| **ffmpeg** / **ffprobe** | 媒体探测和转码 | 安装发行版提供的 FFmpeg，确认包含所需编码器 |
+| **b3sum** | BLAKE3 索引和校验 | 安装系统软件包或执行 `cargo install --locked b3sum` |
+| **qt-faststart** | 可选的无损 MP4 重封装 | 使用 FFmpeg 软件包提供的工具，或在 FFmpeg 源码树中执行 `make qt-faststart` |
 
-硬件编码需要支持 VAAPI 的 GPU 以及 `/dev/dri/renderD128` 设备节点。
+Flow 在 `/usr/bin` 和 `/usr/local/bin` 中查找工具。`b3sum` 也可安装到 Cargo 的 bin 目录。请使用可信来源并及时更新。VAAPI 需要兼容的 GPU、驱动以及访问渲染设备（如 `/dev/dri/renderD128`）的权限。
 
 ## 构建
 
@@ -33,76 +33,90 @@
 
 ```bash
 sudo apt update
-sudo apt install -y libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+sudo apt install -y build-essential git libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev \
   libgl-dev libclang-dev pkg-config ffmpeg
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install -y libXi-devel libXcursor-devel libXrandr-devel libXinerama-devel \
+sudo dnf install -y gcc git libXi-devel libXcursor-devel libXrandr-devel libXinerama-devel \
   mesa-libGL-devel clang-devel pkgconf-pkg-config ffmpeg
 ```
 
 ### 2. Rust 工具链
 
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"
-```
+通过 [rustup](https://rustup.rs/) 安装稳定版 Rust，构建时使用仓库内锁定的依赖版本。
 
 ### 3. 构建与运行
 
 ```bash
-git clone https://github.com/JasonL111/flow-rs.git
-cd flow-rs
-
-# debug
-cargo run
-
-# release（优化二进制）
-cargo build --release
+git clone https://github.com/JasonL111/Flow-rs.git
+cd Flow-rs
+cargo run --locked
+# 发布版
+cargo build --release --locked
 ./target/release/flow
 ```
 
 ## 使用方法
 
-启动 GUI 并选择根目录。从侧边栏选择一个操作：
+在 **Root** 中选择专用素材目录。根目录初始为空，切换后会重置来源、输出和索引路径。**Dry Run** 和 **Keep Originals** 默认开启。
 
-| 操作 | 说明 |
-|---|---|
-| **Sort** | 按扩展名将文件移动到 `MP4/`、`PREVIEW/`、`OTHER/` |
-| **Filter** | 将短视频（≤ 3 秒）移动到 `LOW_QUALITY/` |
-| **Compress** | 将符合条件的视频转码为 AV1；输出到源目录或单独的 `_C` 目录 |
-| **Preview** | 通过 VAAPI 生成 1080p 小型 HEVC 预览（`_tiny.mp4`），输出到单独的 `_tiny` 目录 |
-| **Index** | 扫描目录并生成 `.b3` BLAKE3 索引文件 |
-| **Full Pipeline** | Sort → Filter → Compress → Index |
+1. 选择操作并点击 **Run**。预演可能调用媒体探测工具，不创建输出文件或目录。依赖后续移动或转码结果的步骤会标记为 `deferred`（待确定）。
+2. 核对计划。压缩和预览的默认输入目录为 `MP4/`，建议输出目录分别为 `MP4_C/` 和 `MP4_tiny/`。
+3. 取消勾选 **Dry Run**，重新运行，确认 Live 模式下的实际路径。查看完成、跳过和失败数量。批次失败会阻止流水线继续执行，取消或失败时已完成的操作仍然保留。
+
+Sort 跳过隐藏项、版本控制项目、受管目录和默认输出目录。Full Pipeline 分类时还会跳过本次选择的输出子目录。建议将其他自定义输出放在分类目录之外。Sort 和 Filter 遇到重名时会保留两份文件，即使内容相同，也会给新文件加上编号，如 `clip__1.mp4`。
 
 ### 设置
 
 | 设置 | 说明 |
 |---|---|
-| **Dry Run** | 仅预览操作，不修改文件 |
-| **Encoder** | `VAAPI`（硬件，通过 `/dev/dri/renderD128`）或 `SVT-AV1`（软件） |
-| **Codec Mode** | `non_av1` — 转码所有非 AV1 内容；`hevc_only` — 仅转码 H.265/HEVC |
-| **Keep Originals** | 保留源文件，同时保留压缩后的 `_av1.mp4` 副本 |
-| **Fast Start MP4** | 将转码后 MP4 的 `moov` 原子移至文件头部（`+faststart`），使播放可在下载完成前开始。当转码未达到压缩比阈值时，使用 `qt-faststart` 对原文件进行无损重封装以保持 faststart 不变；若重封装失败，则以 `_qtfail` 后缀输出非 faststart 副本并记录警告日志 |
+| **Encoder** | 默认使用 VAAPI 硬件编码，可切换到 SVT-AV1 软件压缩。生成预览始终使用 VAAPI |
+| **Codec Mode** | `non_av1` 选择非 AV1 视频，`hevc_only` 仅选择 H.265/HEVC |
+| **Keep Originals** | 保留原件并生成 `_av1.mp4` 等副本。关闭后允许移动或替换原件。转码时如有未纳入输出的额外轨道，仍保留原件 |
+| **Size keep ratio** | 默认仅接受小于原件体积 90% 的 AV1 文件。未达标时保留原始内容，另存副本时使用 `_oth` 后缀 |
+| **Fast Start MP4** | 将 `moov` 原子移至文件头部。压缩比未达标时尝试用 `qt-faststart` 重封装。失败时记录警告，并以 `_qtfail` 后缀保留原始内容 |
+
+带 `_av1`、`_oth` 或 `_qtfail` 后缀的文件可以直接复制或移动。已有副本和预览可能按文件名跳过，请自行核实其内容。预览目标码率为源码率的 1/20，最低 300 kb/s。最大码率取源码率的 1/6 与目标码率中的较大值。
 
 ### SVT-AV1 选项
 
-使用软件编码器时：
+- **Preset** 范围 0–13，默认 8。数值越小，速度越慢，质量通常越高。
+- **CRF** 范围 0–63，默认 30。数值越小，质量通常越高，文件越大。
+- **CPU Limit** 通过 `/usr/bin/taskset` 将编码进程限制在当前进程允许使用的前 *N* 个逻辑 CPU 上。留空表示不限制 CPU 亲和性。
 
-- **Preset**（0–13）— 数值越小越慢、质量越好；默认 8
-- **CRF**（0–63）— 数值越小质量越好、文件越大；默认 30
-- **CPU Limit** — 通过 Linux CPU 亲和性（`taskset -c 0-N-1`）将编码进程限制在最多 *N* 个逻辑 CPU 上运行。留空表示不限制。**这不是** SVT 的 `lp`/`pin`，也不是 FFmpeg 的线程数 — 内核调度器只是阻止 FFmpeg 的线程跑到所选 CPU 范围之外。需要系统安装 `taskset` 工具。
+## 校验 BLAKE3 基线
 
-## 安全性
+每条记录依次包含由 64 个小写十六进制字符组成的摘要、两个空格和相对于扫描目录的路径。同步时只计算新路径的摘要，保留已有哈希和已缺失文件的记录，以便发现文件修改或删除。即使清单另存于其他位置，也应在扫描目录下执行校验。
 
-- **Dry run** 模式在执行前预览所有操作
-- **禁用路径** — 拒绝操作系统目录（`/proc`、`/sys`、`/dev`、`/etc` 等）
-- **文件锁** — 在根目录使用 `flock(2)` 锁定 `.flow.lock`，防止同一根目录上的并发实例
-- **完整性校验** — 覆盖前校验文件大小与 inode；替换原文件前验证转码时长
-- **压缩比阈值** — 当 AV1 输出不够小时保留原文件（可在界面中配置；默认要求输出 `< 0.90` × 原始大小，即至少小 10 %）
+```bash
+cd /data/import/MP4_C
+b3sum -c MP4_C.b3
+```
+
+如果本机将 `b3sum` 命名为 `b3`，可执行 `b3 -c MP4_C.b3`。建议另外保管一份可信基线。若旧清单只记录文件名，无法确定对应的子目录，请保留旧清单并选择新的 `.b3` 路径。遇到不可读条目、链接或无效记录时，索引操作会停止。
+
+## 安全与恢复
+
+- 使用普通账号和支持目录锁、`renameat2`、目录同步的 Linux 本地文件系统。移动操作要求源与目标位于同一文件系统。请选择受保护目录（包括 `/tmp` 和 `/var`）以外的 UTF-8 路径。Flow 拒绝 `..` 和所选路径中的符号链接，媒体扫描跳过链接。
+- Flow 锁定任务目录并在提交前检查源文件身份和元数据，其他程序仍可修改文件。请先完成导入，暂停其他写入任务并做好备份。处理不可信媒体时，建议隔离任务并禁用网络，预演时同样适用。媒体工具通过 `/proc/<pid>/fd` 访问已打开的文件。
+- 子进程继承 Linux `no_new_privs` 和最小环境，只允许指定的本地媒体格式和协议。探测超时 60 秒，每个文件的哈希计算和重封装各限 1 小时，转码限 24 小时，连续 5 分钟无输出也会终止。各进程虚拟内存上限分别为探测和哈希计算 4 GiB、重封装 16 GiB、转码 32 GiB。处理外部素材时仍需操作系统隔离和配额。
+- 发布转码产物前会核验时长和轨道信息。被替换的原件和旧版索引存放在原文件所在目录的私有子目录 `.flow-recovery/<id>/`。核实结果并恢复所需文件后，请手动清理以释放空间。
+- **Save task log** 默认关闭。仅在 Live 模式勾选后，才会将任务报告保存至根目录下的 `.flow-reports/`。报告可能包含文件名，请手动清理。
+
+## 回归检查
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+# 需要 b3sum、FFprobe 和支持 libx264、libsvtav1 的 FFmpeg
+cargo test --locked -- --include-ignored --skip preview_all_encodes_landscape_and_portrait
+# 需要 /dev/dri/renderD128 上的兼容 VAAPI 设备
+cargo test --locked preview_all_encodes_landscape_and_portrait -- --ignored
+```
 
 ## 许可证
 

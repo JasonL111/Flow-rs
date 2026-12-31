@@ -14,3 +14,15 @@ impl std::fmt::Display for FlowError {
 }
 
 impl std::error::Error for FlowError {}
+
+impl From<std::io::Error> for FlowError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Other(value.to_string())
+    }
+}
+
+impl From<rustix::io::Errno> for FlowError {
+    fn from(value: rustix::io::Errno) -> Self {
+        std::io::Error::from(value).into()
+    }
+}

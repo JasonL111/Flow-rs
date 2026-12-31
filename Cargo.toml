@@ -9,14 +9,14 @@ eframe = "0.36"
 egui = "0.36"
 rfd = "0.17"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 regex = "1"
-log = "0.4"
 env_logger = "0.11"
-tempfile = "3"
-filetime = "0.2"
 walkdir = "2"
-fs2 = "0.4"
+rustix = { version = "1.1.7", features = ["fs", "process", "rand", "thread"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.release]
 opt-level = "z"
